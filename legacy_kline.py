@@ -2,7 +2,8 @@
 Bosch BCM. gkbus does neither, this adds them on top of its J2534 adapters.
 
 What the modules expect comes from the GDS definitions and from Dante383's analysis of the Hi-Scan
-Pro firmware (https://github.com/Dante383/cascade-rs, protocol/). Not confirmed on a car yet.
+Pro firmware (https://github.com/Dante383/cascade-rs, protocol/). Not confirmed on a car yet: on the 2007
+Coupe that was tried nothing answered, see docs/status.md.
 """
 import ctypes
 import math
@@ -146,6 +147,9 @@ class BcmTransport(FrameTransport):
         return frame + bytes([checksum(frame)])
 
     def parse_frame(self, frame: bytes) -> bytes:
+        if len(frame) == 5 and frame[:3] == bytes([3, 0x7F, BCM_TESTER]) and checksum(frame[:-1]) == frame[-1]:
+            # 05 EA .. is also a KWP2000 frame without addresses, service EA. This is its refusal
+            raise ChannelException('Another module on the K-line answered instead of the BCM, probably the engine ECU')
         if len(frame) < 4 or frame[0] != len(frame) - 2 or frame[1] != BCM_MODULE or checksum(frame[:-1]) != frame[-1]:
             raise ChannelException('Invalid BCM frame: {}'.format(frame.hex(' ')))
         return frame[2:-1]

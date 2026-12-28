@@ -68,8 +68,24 @@ def test_simk43_layout_matches_gkflasher():
         node = nodes[name, unit]
         assert (node.offset, node.size) == (1 + position, size)
         raw = 100
-        pdu = bytes(node.offset) + raw.to_bytes(size, 'big')
+        pdu = bytes(node.offset) + raw.to_bytes(size, 'little')
         assert node.decode(pdu).value == pytest.approx(raw * factor + add)
+
+
+def test_byte_order():
+    """Answer of a 2007 Coupe 2.0 (EHSC), ignition on, engine off, shortened to what is checked"""
+    pdu = bytearray(163)
+    for offset, data in ((2, '77'), (5, '48'), (34, '3505'), (39, '56005600'), (100, 'e33b')):
+        pdu[offset:offset + len(data) // 2] = bytes.fromhex(data)
+    values = {(x.name, x.unit): x.decode(bytes(pdu)).value for x in load_definition('EHSC').module.current_data}
+    assert values['Battery Positive Voltage', 'V'] == pytest.approx(12.1, abs=0.05)  # the adapter measured 12.2
+    assert values['Engine Coolant Temperature Sensor', '°C'] == 6
+    assert values['Target Idle Speed', 'RPM'] == 1333
+    assert values['Oxygen Sensor-Bank1/Sensor1', 'mV'] == pytest.approx(420, abs=1)
+    assert values['Idle Speed Control Actuator', '%'] == pytest.approx(23.4, abs=0.1)
+    # 1 is msb first, in the same definition as 2
+    module = load_definition('EHSC').module
+    assert {x.byte_order for x in module.current_data + module.freeze_frame if x.size == 2} == {'big', 'little'}
 
 
 def test_nodes_sharing_a_byte_are_all_kept():

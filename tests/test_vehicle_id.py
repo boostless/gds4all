@@ -45,7 +45,7 @@ def car():
                 device.ecu.answer = lambda pdu: b'\x00'
             return EcuConnection(module, device=device, on_traffic=lambda way, pdu: sent.append((way, pdu)))
         result = identify(connect)
-        assert {pdu[0] for way, pdu in sent if way == 'TX'} <= {0x81, 0x3E, 0x1A, 0x21, 0x09}  # nothing but reads
+        assert {pdu[0] for way, pdu in sent if way == 'TX'} <= {0x81, 0x3E, 0x1A, 0x21, 0x09, 0x82}  # nothing but reads
         return result
     return run
 

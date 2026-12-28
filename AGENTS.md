@@ -2,7 +2,7 @@
 
 Diagnostic program for Hyundai and Kia vehicles up to 2010 (Python, PySide6), driven by the decrypted definitions of GDS, the manufacturer's tool. Main target: a 2007 Hyundai Coupe GK FL2 2.0 (`HD COUPE(GK)`, 2007, `G 2.0 DOHC`) with a Tactrix OpenPort 2.0.
 
-**Nothing has been tried on a real car yet.** Everything rests on the simulator, the definitions and other people's notes. Never write or say that something works on a car until a recording shows it.
+**Tried once on the real car (2026-12-28, recording with v0.0.6):** reading the engine ECU over K-line (`EHSC`: identification, trouble codes, readiness, live data) works. Everything else, all writing and testing included, rests on the simulator, the definitions and other people's notes. Never write or say that something works on a car until a recording shows it.
 
 Read next:
 - [docs/status.md](docs/status.md): what is done, what is open, what to do with a recording from the car
@@ -71,6 +71,7 @@ Keep these, and their tests, unless the user explicitly decides otherwise:
 
 ## Traps
 
+- `datatype` of a live value is its byte order (1 msb, 2 lsb first). Siemens ECUs send most 16 bit values lsb first.
 - One GDS code can mean several files (`BCF1` is `BCF1G0` and `BCF1N0`). `load_ecu()` takes the largest, `bcm_variants()` tells BCMs apart.
 - `utils` has a global named `collections`, so `from utils import *` hides the standard module.
 - Two definitions can't be parsed (one malformed, one in an encoding expat doesn't know). Catch `ParseError` and `ValueError`.

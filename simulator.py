@@ -129,7 +129,7 @@ class SimulatedModule:
         for node in sorted(nodes, key=lambda x: x.name in SIGNALS):  # known ones win where values overlap
             conversion, limit = node.conversion, 256 ** node.size - 1
             if isinstance(conversion, ConversionBitfieldEnum):
-                raw = int.from_bytes(data[node.offset:node.offset + node.size], 'big')
+                raw = int.from_bytes(data[node.offset:node.offset + node.size], node.byte_order)
                 if conversion.one_hot:
                     raw = 2
                 elif node.name in ('Main Relay', 'Fuel Pump Run Status', 'Ignition Voltage', 'Fuel System Status'):
@@ -141,7 +141,7 @@ class SimulatedModule:
                 raw = min(max(round((value + conversion.add) / conversion.factor), 0), limit)
             else:
                 raw = limit // 3
-            data[node.offset:node.offset + node.size] = raw.to_bytes(node.size, 'big')
+            data[node.offset:node.offset + node.size] = raw.to_bytes(node.size, node.byte_order)
         header = header[:min(x.offset for x in nodes)]
         data[:len(header)] = header
         return bytes(data)

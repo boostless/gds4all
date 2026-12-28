@@ -149,7 +149,7 @@ class CurrentDataNode(GdsDataClass):
 	position: int
 
 	size: int
-	data_type: str # ??
+	data_type: str # byte order, 1 - msb, 2 - lsb first (keyvalue.xml)
 
 	min_value: int | None
 	max_value: int | None
@@ -165,12 +165,16 @@ class CurrentDataNode(GdsDataClass):
 	def __repr__ (self) -> str:
 		return 'CurrentDataNode(i={}, name=\'{}\', position={}, size={}, unit=\'{}\', conversion={})'.format(self.index, self.name, self.position, self.size, self.unit, self.conversion)
 
+	@property
+	def byte_order (self) -> str:
+		return 'little' if self.data_type == '2' else 'big'
+
 	def decode (self, pdu: bytes) -> Reading | None:
 		"""None if the response is too short to hold this value"""
 		raw = pdu[self.offset:self.offset + self.size]
 		if self.offset < 0 or len(raw) != self.size:
 			return None
-		value = self.conversion.apply(raw)
+		value = self.conversion.apply(raw[::-1] if self.byte_order == 'little' else raw)
 		if value is None:
 			return Reading('0x' + raw.hex().upper(), None, raw)
 		if isinstance(self.conversion, ConversionBitfieldEnum):

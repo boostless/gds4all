@@ -6,7 +6,7 @@ How sure a fact is:
 - **source**: documented by someone else, linked
 - **inferred**: our reading of the data, plausible but unconfirmed
 
-Nothing here has been confirmed on a car by this project.
+- **car**: seen in a recording from the user's 2007 Coupe 2.0, 2026-12-28
 
 ## Definitions
 
@@ -22,6 +22,12 @@ GDS counts bytes from 1 in the whole frame, header included, two bytes for a CAN
 - DTCs, identification, special functions: `startpos - 1 - header`
 
 `header` is 2 for CAN and BCM, 3 for ISO 9141-2, and 3 or 4 for KWP2000 depending on whether the response pattern has a separate length byte (`response_header_size`). The result matches the table [GKFlasher](https://github.com/Dante383/GKFlasher) uses for SIMK43 ECUs, which is a test.
+
+### Byte order
+
+`datatype` of a `currentdatanode`: 1 is msb first, 2 lsb first (data: `keyvalue.xml` says so; car: on `EHSC` only lsb first gives sensible values, such as 1333 rpm target idle and 420 mV from the oxygen sensors). Both occur in one definition. Up to v0.0.6 everything was read msb first, so most 16 bit values of Siemens ECUs were wrong.
+
+Special functions have no such attribute. The memory read of the ignition test is read msb first, unconfirmed. As the CPU stores lsb first, that may be wrong.
 
 ### Conversions (`convrule`)
 
@@ -82,7 +88,7 @@ GDS lists the values of `12 00 00` among the live data. They are from when a cod
 
 | System | Candidates |
 |---|---|
-| Engine, EOBD | `ES1G` (CAN 7E0/7E8) or `EHSC` (K-line 0x11). Probably `ES1G`, see below |
+| Engine, EOBD | **`EHSC` (K-line 0x11) on the user's car**, no answer on CAN (car). GDS also lists `ES1G` (CAN 7E0/7E8) |
 | ABS/ESP | `ABSK` (KWP2000, 0x28) or `ABS9` (ISO 9141-2, init 0x30) |
 | Airbag | `BAGI` (KWP2000, 0x58) or `BAG5` (ISO 9141-2, init 0x36). Probably `BAGI` |
 | BCM | `BCF1` or `BCM0` |
@@ -93,11 +99,17 @@ GK from 2002 to 2006: the same families, engine always on K-line. RC (1997-2001)
 
 VIN: `1A 90`, as GKFlasher reads it. Engine software version: `1A 8D`.
 
+What the engine ECU of the user's car says (car): `81` → `C1 EF 8F`, VIN blank (`FF`), `1A 8E` `G7FCMP6A----` (calibration), `1A 8D` `KR77025160--` (program), `1A 8C` `KR77025241--`. `18 00 FF 00` → `58 00`. The immobilizer `IMMA` is the same ECU, address 0x11. GKFlasher identifies it as SIMK43 2.0 4 Mbit. The program id is the one found in ca663056 files, at `0x2005C` of a full image. The software version isn't in GDS' ignition test table, so that test is refused.
+
+An ECU whose session wasn't ended with `82` ignores the next fast init, but still answers requests (car).
+
 ## Ignition test
 
 Step 1 of special function 53000 lists software versions, the steps from 4 on hold memory addresses. GDS doesn't say which belongs to which. They match by position (inferred): in all 86 definitions both lists have the same length, and of 103 versions only 5 lead to different addresses in different places. A version listed twice with different addresses in one definition is refused.
 
 ## Bosch BCM
+
+Not reached yet (car): `05 EA 52 23 45 00 A9` got no answer, with pin 15 grounded and without. Right after an open engine session the answer was `03 7F EA 11 7D`. Read as KWP2000 without addresses that is "service EA not supported", so the engine ECU was on the line (inferred). The attempt with pin 15 grounded failed after 0.1 s instead of the 1 s timeout, so something answered there too: grounding it through the OpenPort probably did not take the ECU off the line (inferred).
 
 PDU commands: `50 <address>` reads a byte, `51 <address> <value>` writes one, `52 23 45 00` starts, `60 01` ends.
 

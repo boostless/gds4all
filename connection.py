@@ -40,6 +40,8 @@ READ_ONLY_SERVICES = {
     Framing.BCM: BCM_READ_COMMANDS,
 }
 BCM_READ_BATTERY = b'\x50\xFF\x2B'
+STOP_COMMUNICATION = 0x82
+RELAY_SETTLE_TIME = 0.2
 
 
 class DiagnosticError(RuntimeError):
@@ -188,6 +190,7 @@ class EcuConnection:
         for grounded in ((True, False) if setup.ground_pin_15 else (False,)):
             if grounded:
                 self._pin_grounded = self._device.ground_pin(ObdPin.L_LINE)
+                time.sleep(RELAY_SETTLE_TIME)  # a relay in the BCM has to switch the line over
             elif self._pin_grounded:
                 self._release_pin()
             self.transport = BcmTransport(self._device)
@@ -234,7 +237,13 @@ class EcuConnection:
     def disconnect(self) -> None:
         with self._lock:
             if self.transport is not None:
-                for request in self.module.communication_setup.stop_requests:
+                setup = self.module.communication_setup
+                requests = list(setup.stop_requests)
+                if setup.framing == Framing.KWP and all(x.service != STOP_COMMUNICATION for x in requests):
+                    # an ECU left in its session ignores the next fast init, and answers requests
+                    # meant for the BCM on the same line (seen on a 2007 Coupe)
+                    requests.append(Request(bytes([STOP_COMMUNICATION]), setup.tx_id, setup.rx_id, self._default_length_byte))
+                for request in requests:
                     try:
                         self.execute(request.pdu, request.length_byte, timeout=0.3, retries=0)
                     except DiagnosticError:

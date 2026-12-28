@@ -80,6 +80,8 @@ def test_frames():
     assert iso.build_frame(b'\xB1\x0E').hex() == '686af1b10e82'
     assert bcm.build_frame(b'\x52\x23\x45\x00').hex() == '05ea52234500a9'
     assert iso.parse_frame(bytes.fromhex('486B32F10E01020304') + b'\xEE').hex() == 'f10e01020304'
+    with pytest.raises(ChannelException, match='instead of the BCM'):
+        bcm.parse_frame(bytes.fromhex('037fea117d'))  # what a 2007 Coupe sent
     for transport in (iso, bcm):
         with pytest.raises(ChannelException):
             transport.parse_frame(b'\x48\x6B\x32\xF1\x00')

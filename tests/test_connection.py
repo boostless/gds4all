@@ -117,3 +117,11 @@ def _mute(channel):
 
 def test_exit_step_is_not_a_real_step():
     assert all(EXIT_STEP not in x.steps for x in load_definition('EHSC').functions)
+
+
+@pytest.mark.parametrize('code', ['EHSC', 'IMMA'])
+def test_kline_session_is_ended(connect, code):
+    """IMMA has no request for it. Left open, the ECU answered requests meant for the BCM"""
+    connection, ecu = connect(code)
+    connection.disconnect()
+    assert ecu.requests[-1] == b'\x82' and ecu.requests.count(b'\x82') == 1

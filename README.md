@@ -46,7 +46,7 @@ Everything else [gkbus](https://github.com/Dante383/gkbus) supports shows up in 
 
 ### First time on a car
 
-Nobody has reported back from a real car yet, so start with the **Car test**: ignition on, engine off, press "Start car test…" and choose where to save. It only reads and takes a few minutes. It is normal that some ECUs don't answer, as GDS lists several candidates per system and a car has one of them. "Include other K-line pins" is for an adapter lead, see Limits.
+So far it has read one real car, the engine ECU of a 2007 Coupe 2.0 over K-line (identification, trouble codes, live data). Nothing else has been confirmed, so start with the **Car test**: ignition on, engine off, press "Start car test…" and choose where to save. It only reads and takes a few minutes. It is normal that some ECUs don't answer, as GDS lists several candidates per system and a car has one of them. "Include other K-line pins" is for an adapter lead, see Limits.
 
 If something doesn't work, the saved `.jsonl` file shows why. The serial number of the VIN is blanked out in it.
 

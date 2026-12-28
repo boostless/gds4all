@@ -1,6 +1,6 @@
 # Status
 
-Last updated 2026-12-28, after v0.0.6. Update this file when something here changes.
+Last updated 2026-12-28, after the first recording from the car. Update this file when something here changes.
 
 ## Done
 
@@ -13,9 +13,21 @@ Last updated 2026-12-28, after v0.0.6. Update this file when something here chan
 - BCM output tests, built and locked
 - Windows installer and portable zip from a tag, with checksums
 
-## Waiting for the car
+## First recording from the car
 
-The user is going to run the **Car test** on the 2007 Coupe with v0.0.6 and send the `.jsonl` file. Expected: one of `ES1G` and `EHSC` connects, more likely `ES1G` over CAN, the transmission doesn't (it is a manual), ABS and airbag are skipped without an adapter lead. v0.0.6 skips the headlight levelling too, later versions try it on pin 7.
+2026-12-28, v0.0.6, ignition on, engine off, other pins included. Whether an adapter lead was connected isn't known.
+
+| Module | Result |
+|---|---|
+| Engine `EHSC`, K-line | Works: identification, 0 trouble codes, readiness, 38 live values at 3.8 reads per second |
+| Immobilizer `IMMA` | Connects, it is the engine ECU |
+| `ES1G`, transmission | No answer, as expected: engine on K-line, manual gearbox |
+| BCM `BCF1`, `BCM0`, `CS02` | No answer. See [protocols.md](protocols.md), stays locked |
+| ABS, airbag, headlight levelling | No answer. Says nothing without an adapter lead for pins 8 and 12 |
+
+Fixed because of it, after v0.0.6: byte order of 16 bit values, K-line sessions are always ended, a pause after grounding pin 15, a clear message when another module answers instead of the BCM.
+
+Next from the car: a recording with the fixed version and the engine running and warm, to check rpm, air flow, fuel trims and oxygen sensors.
 
 ### What to do with a recording
 
