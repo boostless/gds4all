@@ -1,41 +1,63 @@
 # gds4all
 
-Command line GDS parser for 2010 and prior Hyundai vehicles.
+Diagnostic tool for 2010 and prior Hyundai and Kia vehicles, driven by the definitions of the manufacturer's GDS tool.
 
-It parses and extracts information on vehicle modules. 
-
-Information includes connection payloads and parameters, DTCs the module can report, data that can be read, actuation tests, and additional functions a module supports.
-
-Basic communication has been implemented for reading CAN module DTCs from Linux. Support for K-Line modules and Windows is anticipated in future.
+It shows what GDS knows about a vehicle's modules (connection payloads, DTCs, live data, actuation tests, additional functions) and uses it to talk to them over CAN and K-line.
 
 This project is supported by [OpenGK.org](https://opengk.org)
 
+![Live data, here from the built-in simulator](docs/live_data.png)
+
 ## Installation
 
-Clone the repository
+**Windows:** download the installer from the [releases](https://github.com/boostless/gds4all/releases), or the portable zip. The installer isn't signed, so Windows SmartScreen may warn about it.
 
-`git clone https://github.com/OpenGK-org/gds4all.git`
+**From source**, with Python 3.12 or newer:
 
-Install Python 3.10 for your specific operating system
-https://www.python.org/downloads/release/python-31020/
+```
+git clone https://github.com/boostless/gds4all.git
+cd gds4all
+python -m pip install -r requirements.txt
+python gui.py
+```
 
-Install required packages
+## Adapters
 
-`python3 -m pip install requirements.txt`
+The **Tactrix OpenPort 2.0** does both CAN and K-line. Its driver is included, on Windows there is nothing else to install. Take the microSD card out of the cable, and close other programs that use it. On Linux it needs a udev rule, see [gkbus](https://github.com/Dante383/gkbus#j2534).
 
-Confirm that no errors occurred.
+Everything else [gkbus](https://github.com/Dante383/gkbus) supports shows up in the adapter list too. "Simulator" needs no car, its values are made up.
 
-## Usage
+## Using it
 
-### Parse GDS definitions
-Run `python3 gds4all.py` and follow the interactive selection.
+1. Select make, model, year and engine, then a system. A system often lists several ECUs, as GDS doesn't know which one a car has. Selecting the system tries them in turn.
+2. Switch the ignition on and press Connect.
 
-### Scan DTCs
-Currently a Linux operating system is assumed. Connect a CANbus adapter to your computer and vehicle, then run `scan_dtcs.py`. 
+| Tab | |
+|---|---|
+| Overview | Protocol, addresses and wiring of the module, identification |
+| Trouble codes | Read, clear, export. Also lists every code the module can report |
+| Live data | All values with min/max, plots of up to four, recording to CSV |
+| Actuation tests | Switch outputs, with a time limit |
+| Special functions | Procedures such as resetting adaptive values. All are shown, the simple ones can be run |
+| Vehicle scan | Identification and trouble codes of every module, with an HTML report |
+| Traffic | Everything sent and received, and raw requests |
 
-Any DTCs will be output to the console, including manufacturer specific ones.
+Actuation tests are refused while the vehicle moves, or when the engine runs and the test needs it off, as far as the module reports speed and rpm. This is no replacement for looking at the car.
 
-### Parameters
-- `-i` `--interactive-select` Prefill selections with indices
-- `-k` `--kia` Use KIA vehicles
-- `--interface` CAN interface name (default: can0)
+### Limits
+
+- About 60% of the definitions use a supported protocol (KWP2000 over CAN or K-line with fast init). ISO 9141-2 and manufacturer specific protocols aren't implemented. On the Coupe GK this concerns the BCM and AHLS.
+- The OpenPort 2.0 only does K-line on OBD pins 7 and 15. Modules on other pins, like ABS (8) and airbag (12) of the Coupe GK, need an adapter lead. One that joins pins 7, 8 and 12 of the car to pin 7 of the cable reaches them all, as they have different addresses. Leave pin 15 out of it: on the GK, grounding it [switches the K-line over to the BCM](https://opengk.org/index.php?title=L-line).
+- Immobilizer, key and coding procedures are never run.
+
+### Command line
+
+- `python gds4all.py` prints everything in a definition
+- `python scan_dtcs.py` reads and clears DTCs. `--interface` selects the adapter (default `j2534:openport`, or e.g. `can0`)
+- `-i` `--interactive-select` prefills the selections with indices, `-k` `--kia` uses Kia vehicles
+
+## Development
+
+`python -m pip install -r requirements-build.txt`, then `python -m pytest tests`. The tests run the whole program against the simulator.
+
+Pushing a tag like `v0.0.1` builds the Windows installer and portable zip and publishes them as a release.

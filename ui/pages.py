@@ -1,0 +1,601 @@
+import csv
+import html
+import time
+from datetime import datetime
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (
+    QCheckBox, QDoubleSpinBox, QFormLayout, QLineEdit, QPlainTextEdit, QSplitter, QTableWidgetItem,
+    QVBoxLayout, QWidget,
+)
+
+from connection import READ_SERVICES
+from data_types import Reading
+from dtc import decode_kwp_dtc_status, describe_dtc
+from special_functions import EXIT_STEP, run_step
+from ui import theme
+from ui.plot import PlotStack
+from ui.widgets import Page, SortItem, button, fill_table, filter_box, label, make_table, row, row_data
+
+MAX_PLOTS = 4
+
+
+def pin_warning(setup) -> str:
+    """What has to be wired by hand for a module that isn't on the standard K-line pin"""
+    if not setup.is_kline or setup.kline_pin == 7:
+        return ''
+    if setup.kline_pin is None:
+        return 'The OBD pin of this module\'s K-line is not known. The adapter uses pin 7.'
+    return ('This module\'s K-line is on OBD pin {0}, not 7. The OpenPort 2.0 can only do K-line on pins 7 '
+            'and 15, so it needs an adapter lead from pin {0} of the car to pin 7 of the cable.').format(setup.kline_pin)
+
+
+def status_text(dtc) -> str:
+    return ', '.join(decode_kwp_dtc_status(dtc.status)) if dtc.status is not None else 'Reported'
+
+
+class OverviewPage(Page):
+    def __init__(self, engine) -> None:
+        super().__init__(engine)
+        self.title = label('Select a module', 'heading')
+        self.warning = label('', 'warning')
+        self.warning.hide()
+        self.form = QFormLayout()
+        self.form.setHorizontalSpacing(24)
+        self.values = {}
+        for name in ('Definition', 'Protocol', 'Addresses', 'OBD connection', 'Definition contains'):
+            self.values[name] = label('–')
+            self.values[name].setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            self.form.addRow(label(name, 'secondary'), self.values[name])
+        self.table = make_table(['Identification', 'Value'], 1)
+        self.table.setColumnWidth(0, 240)
+        read = button('Read identification', self.read)
+        self.controls = [read]
+        self.body.addWidget(self.title)
+        self.body.addWidget(self.warning)
+        self.body.addLayout(self.form)
+        self.body.addLayout(row(read, None, button('Export CSV…', lambda: self.export_table(self.table, 'identification.csv'))))
+        self.body.addWidget(self.table, 1)
+
+    def show_definition(self, definition) -> None:
+        super().show_definition(definition)
+        self.table.setRowCount(0)
+        if definition is None:
+            return
+        module, setup = definition.module, definition.module.communication_setup
+        self.title.setText('Module {}'.format(definition.code))
+        self.values['Definition'].setText(module.system_id or '–')
+        self.values['Protocol'].setText(setup.protocol_name)
+        ids = [x for x in (setup.tx_id, setup.rx_id) if x is not None]
+        self.values['Addresses'].setText(
+            '–' if len(ids) < 2 else ('CAN 0x{:03X} → 0x{:03X}' if setup.is_can else 'Module 0x{:02X}, tester 0x{:02X}').format(*ids))
+        self.values['OBD connection'].setText(
+            'CAN, pins 6 and 14, 500 kbit/s' if setup.is_can
+            else 'K-line, pin {}, 10400 baud'.format(setup.kline_pin or 'unknown') if setup.is_kline else '–')
+        self.values['Definition contains'].setText('{} live values, {} trouble codes, {} actuation tests, {} special functions'.format(
+            len(module.current_data), len(module.dtcs), len(module.actuation_tests), len(definition.functions)))
+        warning = setup.unsupported_reason or pin_warning(setup)
+        self.warning.setText(warning)
+        self.warning.setVisible(bool(warning))
+
+    def set_online(self, online: bool) -> None:
+        super().set_online(online)
+        if online:
+            self.read()
+
+    def read(self) -> None:
+        self.engine.with_connection(
+            'Reading identification', lambda c: c.read_identification(),
+            lambda rows: fill_table(self.table, rows or [['–', 'The module did not report any identification']]), self.failed)
+
+
+class DtcPage(Page):
+    def __init__(self, engine) -> None:
+        super().__init__(engine)
+        self.table = make_table(['Code', 'Description', 'Status', 'Status byte'], 1)
+        self.table.setColumnWidth(0, 90)
+        self.table.setColumnWidth(2, 170)
+        self.summary = label('Connect and read the trouble codes', 'secondary')
+        self.known = QCheckBox('Show every code this module can report')
+        self.known.toggled.connect(self.refresh)
+        read, self.clear_button = button('Read codes', self.read, 'primary'), button('Clear codes…', self.clear, 'danger')
+        self.controls = [read, self.clear_button]
+        self.dtcs = None
+        self.body.addLayout(row(read, self.clear_button, None, filter_box(self.table, 'Filter codes'),
+                                button('Export CSV…', lambda: self.export_table(self.table, 'trouble_codes.csv'))))
+        self.body.addLayout(row(self.summary, self.known))
+        self.body.addWidget(self.table, 1)
+
+    def show_definition(self, definition) -> None:
+        super().show_definition(definition)
+        self.dtcs = None
+        self.refresh()
+
+    def refresh(self) -> None:
+        if self.known.isChecked() and self.definition:
+            codes = self.definition.module.dtcs
+            fill_table(self.table, [[x.header, describe_dtc(x) or '(no description)', '', ''] for x in codes])
+            self.summary.setText('{} codes in the definition. This is not what the module reports.'.format(len(codes)))
+            return
+        fill_table(self.table, [
+            [x.header, describe_dtc(x) or '(unknown code)', status_text(x),
+             '' if x.status is None else '0x{:02X}'.format(x.status)] for x in self.dtcs or []])
+        for r in range(self.table.rowCount()):
+            item = self.table.item(r, 2)
+            color = theme.CRITICAL if 'Present' in item.text() else theme.WARNING
+            item.setForeground(QColor(color))
+        if self.dtcs is None:
+            self.summary.setText('Not read yet')
+        elif not self.dtcs:
+            self.summary.setText('No trouble codes stored, read at {:%H:%M:%S}'.format(datetime.now()))
+        else:
+            self.summary.setText('{} trouble code(s), read at {:%H:%M:%S}'.format(len(self.dtcs), datetime.now()))
+
+    def _show(self, dtcs) -> None:
+        self.dtcs = dtcs
+        self.known.setChecked(False)
+        self.refresh()
+
+    def read(self) -> None:
+        self.engine.with_connection('Reading trouble codes', lambda c: c.read_dtcs(), self._show, self.failed)
+
+    def clear(self) -> None:
+        if not self.confirm('Clear trouble codes', 'Clear the trouble codes of {}?\n\nCodes and their freeze frames cannot be '
+                            'brought back. Export them first if you need them. Ignition on, engine off.'.format(self.definition.code), 'Clear codes'):
+            return
+
+        def work(connection):
+            connection.clear_dtcs()
+            return connection.read_dtcs()
+        self.engine.with_connection('Clearing trouble codes', work, self._show, self.failed)
+
+
+class LivePage(Page):
+    PLOT, NAME, VALUE, UNIT, LOW, HIGH = range(6)
+
+    def __init__(self, engine) -> None:
+        super().__init__(engine)
+        self.table = make_table(['Plot', 'Value', 'Current', 'Unit', 'Min', 'Max'], self.NAME, multi=True)
+        for column, width in ((self.PLOT, 44), (self.VALUE, 86), (self.UNIT, 56), (self.LOW, 70), (self.HIGH, 70)):
+            self.table.setColumnWidth(column, width)
+        self.table.itemChanged.connect(self._item_changed)
+        self.plots = PlotStack()
+        self.nodes, self.ranges = [], {}
+        self.running = False
+        self.log_file = self.log_writer = None
+        self.last = 0.0
+        self.rate = label('Stopped', 'secondary')
+        self.start_button = button('Start', self.toggle, 'primary')
+        self.record_button = button('Record to CSV…', self.toggle_recording)
+        self.only_selected = QCheckBox('Read selected rows only (faster)')
+        self.only_selected.toggled.connect(self._apply)
+        self.table.itemSelectionChanged.connect(lambda: self.only_selected.isChecked() and self._apply())
+        self.controls = [self.start_button, self.record_button]
+        self.body.addLayout(row(self.start_button, self.record_button, button('Reset min/max', self.reset),
+                                self.only_selected, None, filter_box(self.table, 'Filter values')))
+        splitter = QSplitter()
+        splitter.addWidget(self.table)
+        splitter.addWidget(self.plots)
+        splitter.setSizes([560, 480])
+        splitter.setChildrenCollapsible(False)
+        self.body.addWidget(splitter, 1)
+        self.body.addWidget(self.rate)
+        engine.readings.connect(self.update_readings)
+
+    def show_definition(self, definition) -> None:
+        super().show_definition(definition)
+        self.stop()
+        nodes = definition.module.current_data if definition else []
+        self.nodes = [x for x in nodes if x.request is not None and x.request.target == definition.module.communication_setup.tx_id]
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(self.nodes))
+        for r, node in enumerate(self.nodes):
+            check = QTableWidgetItem()
+            check.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+            check.setCheckState(Qt.CheckState.Unchecked)
+            self.table.setItem(r, self.PLOT, check)
+            for column, text in ((self.NAME, node.name), (self.VALUE, '–'), (self.UNIT, node.unit), (self.LOW, ''), (self.HIGH, '')):
+                item = SortItem(text)
+                if column in (self.VALUE, self.LOW, self.HIGH):
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.table.setItem(r, column, item)
+            self.table.item(r, self.NAME).setToolTip('{}\nRequest {}, byte {}, {}'.format(
+                node.name, node.request.pdu.hex(' ').upper(), node.offset, node.conversion))
+        # something worth looking at right away
+        wanted = ['Engine Speed', 'Engine Coolant Temperature Sensor', 'Air Flow Rate from Mass Air Flow Sensor']
+        for r, node in enumerate(self.nodes):
+            if node.name in wanted and node.unit not in ('mV', 'V'):
+                wanted.remove(node.name)
+                self.table.item(r, self.PLOT).setCheckState(Qt.CheckState.Checked)
+        self.table.blockSignals(False)
+        self.reset()
+        self._update_plots()
+
+    def set_online(self, online: bool) -> None:
+        super().set_online(online)
+        if not online:
+            self.stop()
+
+    def _checked(self) -> list:
+        return [x for r, x in enumerate(self.nodes)
+                if self.table.item(r, self.PLOT).checkState() == Qt.CheckState.Checked]
+
+    def _item_changed(self, item) -> None:
+        if item.column() != self.PLOT:
+            return
+        if len(self._checked()) > MAX_PLOTS:
+            item.setCheckState(Qt.CheckState.Unchecked)
+            return
+        self._update_plots()
+
+    def _update_plots(self) -> None:
+        self.plots.set_nodes(self._checked())
+
+    def _wanted(self) -> list:
+        if not self.only_selected.isChecked():
+            return self.nodes
+        rows = {x.row() for x in self.table.selectionModel().selectedRows()}
+        checked = {id(x) for x in self._checked()}
+        return [x for r, x in enumerate(self.nodes) if r in rows or id(x) in checked]
+
+    def _apply(self) -> None:
+        if self.running:
+            self.engine.set_live(self._wanted())
+
+    def toggle(self) -> None:
+        if self.running:
+            self.stop()
+            return
+        self.running, self.last = True, 0.0
+        self.start_button.setText('Stop')
+        self.rate.setText('Waiting for data')
+        self._apply()
+
+    def stop(self) -> None:
+        self.running = False
+        self.engine.set_live([])
+        self.start_button.setText('Start')
+        self.rate.setText('Stopped')
+        self._stop_recording()
+
+    def reset(self) -> None:
+        self.ranges = {}
+        self.plots.clear()
+        for r in range(self.table.rowCount()):
+            self.table.item(r, self.LOW).setText('')
+            self.table.item(r, self.HIGH).setText('')
+
+    def update_readings(self, when: float, readings: dict) -> None:
+        if not self.running:
+            return
+        for r, node in enumerate(self.nodes):
+            if id(node) not in readings:
+                continue
+            reading: Reading | None = readings[id(node)]
+            self.table.item(r, self.VALUE).setText(reading.text if reading else 'n/a')
+            if reading is None or reading.value is None or getattr(node.conversion, 'values', None) is not None:
+                continue
+            low, high = self.ranges.get(id(node), (reading, reading))
+            low, high = min(low, reading, key=lambda x: x.value), max(high, reading, key=lambda x: x.value)
+            self.ranges[id(node)] = low, high
+            self.table.item(r, self.LOW).setText(low.text)
+            self.table.item(r, self.HIGH).setText(high.text)
+        self.plots.add(when, readings)
+        if self.last:
+            self.rate.setText('{:.1f} updates per second{}'.format(
+                1 / max(when - self.last, 0.001), ', recording to {}'.format(self.log_file.name) if self.log_file else ''))
+        self.last = when
+        if self.log_writer:
+            try:
+                self.log_writer.writerow(
+                    [datetime.fromtimestamp(when).isoformat(timespec='milliseconds')]
+                    + [x.text if (x := readings.get(id(n))) else '' for n in self.nodes])
+            except OSError as e:
+                self._stop_recording()
+                self.failed('Recording stopped: {}'.format(e))
+
+    def toggle_recording(self) -> None:
+        if self.log_file:
+            self._stop_recording()
+            return
+        path = self.save_path('log_{}_{:%Y%m%d_%H%M%S}.csv'.format(self.definition.code, datetime.now()), 'CSV (*.csv)')
+        if not path:
+            return
+        try:
+            self.log_file = open(path, 'w', newline='', encoding='utf-8-sig')
+        except OSError as e:
+            self.failed('Saving failed: {}'.format(e))
+            return
+        self.log_writer = csv.writer(self.log_file)
+        self.log_writer.writerow(['Time'] + ['{} [{}]'.format(x.name, x.unit) if x.unit else x.name for x in self.nodes])
+        self.record_button.setText('Stop recording')
+        if not self.running:
+            self.toggle()
+
+    def _stop_recording(self) -> None:
+        file, self.log_file, self.log_writer = self.log_file, None, None
+        self.record_button.setText('Record to CSV…')
+        if file:
+            file.close()
+
+
+class ActuationPage(Page):
+    def __init__(self, engine) -> None:
+        super().__init__(engine)
+        self.table = make_table(['Output', 'Conditions', 'Duration', 'Request'], 0)
+        for column, width in ((1, 210), (2, 170), (3, 150)):
+            self.table.setColumnWidth(column, width)
+        self.seconds = QDoubleSpinBox()
+        self.seconds.setRange(0.5, 60)
+        self.seconds.setValue(5)
+        self.seconds.setDecimals(1)
+        self.seconds.setSuffix(' s')
+        self.state = label('No test running', 'secondary')
+        self.start_button = button('Run test…', self.start, 'primary')
+        self.stop_button = button('Stop', engine.stop_test, 'danger')
+        self.stop_button.setEnabled(False)
+        self.controls = [self.start_button]
+        self.body.addWidget(label(
+            'Tests switch real outputs on the car. Vehicle standing still, parking brake on, in neutral, hands clear of fans '
+            'and belts. Every test is stopped after the time limit, when you disconnect and when you close the program.', 'warning'))
+        self.body.addLayout(row(self.start_button, self.stop_button, label('Stop after'), self.seconds, None,
+                                filter_box(self.table, 'Filter tests')))
+        self.body.addWidget(self.table, 1)
+        self.body.addWidget(self.state)
+        engine.actuation.connect(self.changed)
+
+    def show_definition(self, definition) -> None:
+        super().show_definition(definition)
+        tests = definition.module.actuation_tests if definition else []
+        # without a way to switch it off again it isn't offered
+        tests = [x for x in tests if x.start_request and x.start_request.request and x.stop_request and x.stop_request.request]
+        fill_table(self.table, [
+            [x.name, x.start_condition or '–', x.time if x.time not in ('', '0') else 'Until stopped',
+             x.start_request.request.pdu.hex(' ').upper()] for x in tests], tests)
+
+    def start(self) -> None:
+        test = row_data(self.table)
+        if test is None:
+            self.failed('Select a test first.')
+            return
+        if self.confirm('Run actuation test', 'Run "{}" for up to {:g} s?\n\nRequired: {}'.format(
+                test.name, self.seconds.value(), test.start_condition or 'not stated in the definition'), 'Run test'):
+            self.engine.start_test(test, self.seconds.value(), self.failed)
+
+    def changed(self, test, reason: str) -> None:
+        self.stop_button.setEnabled(test is not None)
+        self.state.setText('Running: {}'.format(test.name) if test else 'Test ended: {}'.format(reason))
+        if test is None and reason.startswith('STOP WAS NOT'):
+            self.failed(reason)
+
+
+class FunctionsPage(Page):
+    def __init__(self, engine) -> None:
+        super().__init__(engine)
+        self.table = make_table(['Function', 'Availability'], 1)
+        self.table.setColumnWidth(0, 280)
+        self.text = QPlainTextEdit(readOnly=True)
+        self.run_button = button('Start procedure', self.start, 'primary')
+        self.step_buttons = row()
+        self.function = self.step = None
+        self.table.itemSelectionChanged.connect(self.select)
+        lower = QWidget()
+        layout = QVBoxLayout(lower)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.text)
+        layout.addLayout(self.step_buttons)
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.addWidget(self.table)
+        splitter.addWidget(lower)
+        splitter.setChildrenCollapsible(False)
+        self.body.addLayout(row(self.run_button, None))
+        self.body.addWidget(splitter, 1)
+
+    def show_definition(self, definition) -> None:
+        super().show_definition(definition)
+        functions = definition.functions if definition else []
+        fill_table(self.table, [[x.name, x.blocked_reason or 'Can be run'] for x in functions], functions)
+        self.end()
+
+    def set_online(self, online: bool) -> None:
+        super().set_online(online)
+        self.end()
+
+    def select(self) -> None:
+        self.end()
+
+    def _show_buttons(self, buttons: list[tuple[str, int]]) -> None:
+        while self.step_buttons.count():
+            item = self.step_buttons.takeAt(0)
+            if item.widget():
+                item.widget().hide()
+                item.widget().deleteLater()
+        for text, jump in buttons:
+            self.step_buttons.addWidget(button(text, lambda jump=jump: self.go(jump)))
+        self.step_buttons.addStretch(1)
+
+    def end(self) -> None:
+        self.step = None
+        self.table.setEnabled(True)
+        self.function = row_data(self.table)
+        self._show_buttons([])
+        function = self.function
+        self.run_button.setEnabled(bool(self.online and function and not function.blocked_reason))
+        if function is None:
+            self.text.setPlainText('Service procedures from the definition. Select one to see its steps.')
+            return
+        lines = [function.name, '']
+        for number, step in sorted(function.steps.items()):
+            lines.append('{}. {}'.format(number, step.title or 'Step'))
+            lines += ['     ' + x for x in step.text.split('\n') if x]
+            lines += ['     Sends {}'.format(x.node.request.pdu.hex(' ').upper()) for x in step.requests]
+        self.text.setPlainText('\n'.join(lines))
+
+    def start(self) -> None:
+        if self.confirm('Start procedure', 'Start "{}"?\n\nIt changes settings stored in the module. Follow the conditions '
+                        'shown in each step.'.format(self.function.name), 'Start'):
+            self.table.setEnabled(False)
+            self.run_button.setEnabled(False)
+            self.go(self.function.first)
+
+    def go(self, number: int) -> None:
+        if number == EXIT_STEP or self.function is None:
+            self.end()
+            return
+        step = self.step = self.function.steps[number]
+        self.text.setPlainText('{}\n\n{}'.format(step.title, step.text or 'Working…'))
+        self._show_buttons(step.buttons + ([('Close', EXIT_STEP)] if step.buttons and not any(
+            jump == EXIT_STEP for _, jump in step.buttons) else []))
+        if step.requests:
+            self.engine.with_connection(self.function.name, lambda c: run_step(c, step), self.go, self._step_failed)
+
+    def _step_failed(self, message: str) -> None:
+        self.end()
+        self.failed(message)
+
+
+class ScanPage(Page):
+    def __init__(self, engine) -> None:
+        super().__init__(engine)
+        self.table = make_table(['System', 'Module', 'Result', 'Codes', 'Trouble codes'], 4)
+        for column, width in ((0, 260), (1, 80), (2, 280), (3, 60)):
+            self.table.setColumnWidth(column, width)
+        self.results: list[dict] = []
+        self.get_job = None         # set by the main window: () -> (vehicle name, port, [(System, [Definition])])
+        self.vehicle = ''
+        self.other_pins = QCheckBox('Include modules on other K-line pins (needs an adapter lead)')
+        self.scan_button = button('Scan vehicle', self.scan, 'primary')
+        self.cancel_button = button('Cancel', engine.cancel.set)
+        self.cancel_button.setEnabled(False)
+        self.report_button = button('Save report…', self.report)
+        self.report_button.setEnabled(False)
+        self.body.addLayout(row(self.scan_button, self.cancel_button, self.other_pins, None, self.report_button))
+        self.body.addWidget(label('Reads identification and trouble codes of every module of the selected vehicle. Nothing is '
+                                  'changed. Modules the car does not have show up as not responding.', 'secondary'))
+        self.body.addWidget(self.table, 1)
+
+    def scan(self) -> None:
+        self.vehicle, port, systems = self.get_job()
+        if not port:
+            self.failed('Select an adapter first.')
+            return
+        self.results = []
+        self.table.setRowCount(0)
+        jobs = []
+        for system, definitions in systems:
+            usable, reasons = [], []
+            for definition in definitions:
+                setup = definition.module.communication_setup
+                if setup.unsupported_reason:
+                    reasons.append(setup.unsupported_reason)
+                elif setup.is_kline and setup.kline_pin not in (7, None) and not self.other_pins.isChecked():
+                    reasons.append('Skipped, K-line on OBD pin {}'.format(setup.kline_pin))
+                else:
+                    usable.append(definition)
+            if usable:
+                jobs.append((system, usable))
+            else:
+                self.add({'system': system, 'definition': None, 'dtcs': None, 'information': [],
+                          'problem': reasons[0] if reasons else 'No definition available'})
+        self._running(True)
+        self.engine.scan(jobs, port, self.add, lambda complete: self._running(False), self._scan_failed)
+
+    def _scan_failed(self, message: str) -> None:
+        self._running(False)
+        self.failed(message)
+
+    def _running(self, running: bool) -> None:
+        self.scan_button.setEnabled(not running)
+        self.cancel_button.setEnabled(running)
+        self.report_button.setEnabled(not running and bool(self.results))
+
+    def add(self, result: dict) -> None:
+        self.results.append(result)
+        fill_table(self.table, [self.describe(x) for x in self.results])
+
+    @staticmethod
+    def describe(result: dict) -> list[str]:
+        definition, dtcs = result['definition'], result['dtcs']
+        state = result['problem'] or 'OK'
+        if definition is None and state.startswith('No response'):
+            state = 'Not responding'
+        return ['{} / {}'.format(result['system'].group, result['system'].name), definition.code if definition else '–', state,
+                '' if dtcs is None else str(len(dtcs)), ', '.join(x.header for x in dtcs or [])]
+
+    def report(self) -> None:
+        path = self.save_path('report_{:%Y%m%d_%H%M}.html'.format(datetime.now()), 'HTML (*.html)')
+        if not path:
+            return
+        try:
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(self.build_report())
+        except OSError as e:
+            self.failed('Saving failed: {}'.format(e))
+
+    def build_report(self) -> str:
+        e = html.escape
+        parts = ['<!DOCTYPE html><html lang="en"><meta charset="utf-8"><title>Vehicle report</title><style>'
+                 'body{font:14px "Segoe UI",sans-serif;max-width:900px;margin:32px auto;padding:0 16px;color:#191919}'
+                 'h2{font-size:16px;margin:28px 0 6px}table{border-collapse:collapse;width:100%}'
+                 'td,th{text-align:left;padding:5px 8px;border-bottom:1px solid #ddd}p{color:#5c6370}</style>',
+                 '<h1>Vehicle report</h1><p>{}<br>{:%Y-%m-%d %H:%M}</p>'.format(e(self.vehicle), datetime.now())]
+        for result in self.results:
+            name, code, state, _, _ = self.describe(result)
+            parts.append('<h2>{}</h2><p>Module {}: {}</p>'.format(e(name), e(code), e(state)))
+            rows = ''.join('<tr><td>{}</td><td>{}</td></tr>'.format(e(k), e(v)) for k, v in result['information'])
+            if rows:
+                parts.append('<table>{}</table>'.format(rows))
+            if result['dtcs']:
+                parts.append('<table><tr><th>Code</th><th>Description</th><th>Status</th></tr>{}</table>'.format(''.join(
+                    '<tr><td>{}</td><td>{}</td><td>{}</td></tr>'.format(e(x.header), e(describe_dtc(x)), e(status_text(x)))
+                    for x in result['dtcs'])))
+            elif result['dtcs'] is not None:
+                parts.append('<p>No trouble codes</p>')
+        return ''.join(parts) + '</html>'
+
+
+class TrafficPage(Page):
+    def __init__(self, engine) -> None:
+        super().__init__(engine)
+        self.log = QPlainTextEdit(readOnly=True)
+        self.log.setObjectName('log')
+        self.log.setMaximumBlockCount(5000)
+        self.paused = QCheckBox('Pause')
+        self.entry = QLineEdit(placeholderText='Request without header and checksum, e.g. 1A 8E')
+        self.entry.returnPressed.connect(self.send)
+        send = button('Send', self.send)
+        self.controls = [self.entry, send]
+        self.body.addLayout(row(self.paused, button('Clear', self.log.clear), None, button('Save log…', self.save)))
+        self.body.addWidget(self.log, 1)
+        entry = row(self.entry, send)
+        self.body.addLayout(entry)
+        engine.traffic.connect(self.add)
+
+    def add(self, when: float, module: str, direction: str, data: str) -> None:
+        if not self.paused.isChecked():
+            self.log.appendPlainText('{}.{:03d}  {:<8} {}  {}'.format(
+                time.strftime('%H:%M:%S', time.localtime(when)), int(when * 1000) % 1000, module, direction, data))
+
+    def send(self) -> None:
+        try:
+            pdu = bytes.fromhex(self.entry.text())
+        except ValueError:
+            pdu = b''
+        if not pdu or len(pdu) > 255:
+            self.failed('Enter the request as hex bytes, e.g. 1A 8E.')
+            return
+        if pdu[0] not in READ_SERVICES and not self.confirm(
+                'Send raw request', 'Service 0x{:02X} is not a plain read. It can change the module or switch outputs, '
+                'and nothing checks whether it is safe.\n\nSend {}?'.format(pdu[0], pdu.hex(' ').upper()), 'Send'):
+            return
+        self.engine.with_connection('Sending', lambda c: c.execute(pdu), None, self.failed)
+
+    def save(self) -> None:
+        path = self.save_path('traffic_{:%Y%m%d_%H%M%S}.txt'.format(datetime.now()), 'Text (*.txt)')
+        if path:
+            try:
+                with open(path, 'w', encoding='utf-8') as f:
+                    f.write(self.log.toPlainText())
+            except OSError as e:
+                self.failed('Saving failed: {}'.format(e))

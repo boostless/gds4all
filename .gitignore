@@ -5,3 +5,7 @@ connect-test.py
 module_import.py
 log.py
 notes.txt
+
+build/
+dist/
+.pytest_cache/

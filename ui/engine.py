@@ -1,0 +1,287 @@
+"""The thread that owns the adapter. The UI never touches the bus itself."""
+import logging
+import queue
+import threading
+import time
+from collections.abc import Callable
+from typing import Any
+
+from gkbus.device import find_device
+from gkbus.exceptions import GkbusException
+from PySide6.QtCore import QObject, Signal
+
+from connection import DiagnosticError, EcuConnection, NoResponseError
+from data_types import ActuationTestNode, CurrentDataNode, Module
+from simulator import SimulatedDevice
+
+logger = logging.getLogger(__name__)
+
+SIMULATOR = 'simulator'
+KEEPALIVE_AFTER = 1.5   # seconds without traffic, modules drop the session after about 5
+VOLTAGE_INTERVAL = 5.0
+LOST_AFTER = 3          # failed exchanges in a row
+
+
+class Engine(QObject):
+    connected = Signal(object, str)        # Definition, adapter description
+    disconnected = Signal(str)             # reason, empty if asked for
+    busy = Signal(str)                     # what it is doing, empty when done
+    traffic = Signal(float, str, str, str) # time, module, direction, hex
+    readings = Signal(float, object)       # time, {id(node): Reading | None}
+    voltage = Signal(float)
+    actuation = Signal(object, str)        # test or None, why it ended
+    _deliver = Signal(object, object)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._jobs: queue.Queue = queue.Queue()
+        self._deliver.connect(lambda callback, value: callback(value))
+        self._connection: EcuConnection | None = None
+        self._device = None
+        self._port = ''
+        self._live: list[CurrentDataNode] = []
+        self._test: ActuationTestNode | None = None
+        self._test_deadline = self._test_repeat = 0.0
+        self._failures = 0
+        self._last_voltage = 0.0
+        self._quit = False
+        self.cancel = threading.Event()  # checked by long jobs
+        self._thread = threading.Thread(target=self._run, name='diagnostics', daemon=True)
+        self._thread.start()
+
+    # called by the UI
+
+    def submit(
+        self, label: str, work: Callable[[], Any],
+        done: Callable[[Any], None] | None = None, failed: Callable[[str], None] | None = None,
+    ) -> None:
+        """Run `work` on the bus thread, then `done(result)` or `failed(message)` on the UI thread"""
+        self._jobs.put((label, work, done, failed))
+
+    def connect_module(self, candidates: list, port: str, done, failed) -> None:
+        """Connect to the first of the definitions that answers"""
+        self.submit('Connecting', lambda: self._connect(candidates, port), done, failed)
+
+    def disconnect_module(self) -> None:
+        self.submit('Disconnecting', lambda: self._close(''))
+
+    def with_connection(self, label: str, work: Callable[[EcuConnection], Any], done=None, failed=None) -> None:
+        def job() -> Any:
+            if self._connection is None:
+                raise DiagnosticError('Not connected')
+            return work(self._connection)
+        self.submit(label, job, done, failed)
+
+    def set_live(self, nodes: list[CurrentDataNode]) -> None:
+        self._live = list(nodes)
+
+    def start_test(self, test: ActuationTestNode, seconds: float, failed: Callable[[str], None]) -> None:
+        self.with_connection('Starting {}'.format(test.name), lambda c: self._start_test(c, test, seconds), None, failed)
+
+    def stop_test(self) -> None:
+        self.submit('Stopping the test', lambda: self._stop_test('Stopped'))
+
+    def scan(self, systems: list, port: str, progress: Callable[[Any], None], done, failed) -> None:
+        self.cancel.clear()
+        self.submit('Scanning the vehicle', lambda: self._scan(systems, port, progress), done, failed)
+
+    def shutdown(self) -> None:
+        self.cancel.set()
+        self._live = []
+        self._jobs.put(None)
+        self._thread.join(timeout=8)
+
+    # on the bus thread
+
+    def _run(self) -> None:
+        while not self._quit:
+            try:
+                job = self._jobs.get(timeout=0.001 if self._live or self._test else 0.1)
+            except queue.Empty:
+                self._idle()
+                continue
+            if job is None:
+                self._quit = True
+            else:
+                self._run_job(*job)
+        self._close('')
+        self._close_device()
+
+    def _run_job(self, label, work, done, failed) -> None:
+        self.busy.emit(label)
+        try:
+            result = work()
+        except Exception as e:
+            if not isinstance(e, (DiagnosticError, GkbusException)):
+                logger.exception('%s failed', label)
+            if failed is not None:
+                self._deliver.emit(failed, str(e) or type(e).__name__)
+        else:
+            if done is not None:
+                self._deliver.emit(done, result)
+        finally:
+            self.busy.emit('')
+
+    def _idle(self) -> None:
+        connection = self._connection
+        if connection is None:
+            return
+        now = time.monotonic()
+        try:
+            if self._test is not None:
+                if now >= self._test_deadline:
+                    self._stop_test('Time limit reached')
+                elif self._test.repeat and now >= self._test_repeat:
+                    self._test_repeat = now + 1
+                    connection.start_actuation(self._test)
+            live = self._live
+            if live:
+                values = connection.read_current_data(live)
+                self.readings.emit(time.time(), values)
+            elif now - connection.last_activity > KEEPALIVE_AFTER:
+                connection.keep_alive()
+            self._failures = 0
+        except (DiagnosticError, GkbusException) as e:
+            logger.info('%s', e)
+            self._failures += 1
+            if self._failures >= LOST_AFTER:
+                self._live = []
+                self._close('Connection lost: {}'.format(e))
+                return
+        if now - self._last_voltage > VOLTAGE_INTERVAL:
+            self._last_voltage = now
+            self._read_voltage()
+
+    def _read_voltage(self) -> None:
+        read = getattr(self._device, 'battery_voltage', None)
+        if read is not None:
+            try:
+                self.voltage.emit(read())
+            except GkbusException as e:
+                logger.debug('Reading the battery voltage failed: %s', e)
+
+    def _open_device(self, port: str) -> None:
+        if self._device is not None and self._port == port:
+            return
+        self._close_device()
+        device = SimulatedDevice() if port == SIMULATOR else find_device(port)
+        device.open()
+        self._device, self._port = device, port
+
+    def _close_device(self) -> None:
+        device, self._device, self._port = self._device, None, ''
+        if device is not None:
+            try:
+                device.close()
+            except GkbusException as e:
+                logger.warning('Closing the adapter failed: %s', e)
+
+    def _new_connection(self, module: Module) -> EcuConnection:
+        def on_traffic(direction: str, pdu: bytes) -> None:
+            self.traffic.emit(time.time(), module.system_id or '', direction, pdu.hex(' ').upper())
+        return EcuConnection(module, device=self._device, on_traffic=on_traffic)
+
+    def _connect(self, candidates: list, port: str):
+        self._close('')
+        self._open_device(port)
+        problems = []
+        try:
+            for definition in candidates:
+                connection = self._new_connection(definition.module)
+                try:
+                    connection.connect()
+                except DiagnosticError as e:
+                    problems.append('{}: {}'.format(definition.code, e))
+                    continue
+                self._connection, self._failures, self._last_voltage = connection, 0, 0.0
+                self.connected.emit(definition, self._device.description())
+                return definition
+            raise DiagnosticError('\n'.join(problems) or 'Nothing to connect to')
+        finally:
+            if self._connection is None:
+                self._close_device()  # let the cable be re-plugged or used by something else
+
+    def _close(self, reason: str) -> None:
+        connection, self._connection = self._connection, None
+        if connection is None:
+            return
+        if self._test is not None:
+            self._stop_test('Disconnected', connection)
+        try:
+            connection.disconnect()
+        except (DiagnosticError, GkbusException) as e:
+            logger.info('Disconnecting: %s', e)
+        self._close_device()
+        self.disconnected.emit(reason)
+
+    def _start_test(self, connection: EcuConnection, test: ActuationTestNode, seconds: float) -> None:
+        if self._test is not None:
+            self._stop_test('Another test was started')
+        problem = connection.check_actuation_conditions(test)
+        if problem:
+            raise DiagnosticError(problem)
+        # before sending: if the answer gets lost, the output may still be on and has to be stopped
+        self._test = test
+        self._test_deadline = time.monotonic() + seconds
+        self._test_repeat = time.monotonic() + 1
+        try:
+            connection.start_actuation(test)
+        except NoResponseError:
+            self._stop_test('No response')
+            raise
+        except DiagnosticError:
+            self._test = None
+            raise
+        self.actuation.emit(test, '')
+
+    def _stop_test(self, reason: str, connection: EcuConnection | None = None) -> None:
+        test, connection = self._test, connection or self._connection
+        if test is None or connection is None:
+            return
+        self._test = None
+        for attempt in range(3):
+            try:
+                connection.stop_actuation(test)
+                break
+            except (DiagnosticError, GkbusException) as e:
+                problem = str(e)
+        else:
+            reason = 'STOP WAS NOT CONFIRMED, switch the ignition off. {}'.format(problem)
+        self.actuation.emit(None, reason)
+
+    def _scan(self, systems: list, port: str, progress: Callable[[Any], None]) -> bool:
+        """:param systems: [(System, [Definition])]. Reports a dict per system"""
+        self._close('')
+        self._open_device(port)
+        try:
+            for system, definitions in systems:
+                if self.cancel.is_set():
+                    return False
+                self.busy.emit('Scanning {} / {}'.format(system.group, system.name))
+                self._deliver.emit(progress, self._scan_system(system, definitions))
+            return True
+        finally:
+            self._close_device()
+
+    def _scan_system(self, system, definitions: list) -> dict:
+        result = {'system': system, 'definition': None, 'dtcs': None, 'information': [], 'problem': ''}
+        for definition in definitions:
+            if self.cancel.is_set():
+                break
+            connection = self._new_connection(definition.module)
+            try:
+                connection.connect()
+            except DiagnosticError as e:
+                result['problem'] = str(e)
+                continue
+            result.update(definition=definition, problem='')
+            try:
+                result['information'] = connection.read_identification()
+                if definition.module.dtc_readout is not None:
+                    result['dtcs'] = connection.read_dtcs()
+            except DiagnosticError as e:
+                result['problem'] = str(e)
+            finally:
+                connection.disconnect()
+            break
+        return result

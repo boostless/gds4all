@@ -1,16 +1,16 @@
 import xml.etree.ElementTree as ET
-import os, textwrap, argparse
+import os, shutil, textwrap, argparse
 from data_types import Module
+from dtc import describe_dtc
 from utils import _get, get_from_collection, get_message, load_collections, load_messages
 from selection import interactive_select, load_vehicles, load_ecu, set_prefilled_selects
 
-TERMINAL_WIDTH = os.get_terminal_size().columns
+TERMINAL_WIDTH = max(shutil.get_terminal_size().columns, 60)
 
 def load_arguments():
-    parser = argparse.ArgumentParser(description='Scan DTCs from a Hyundai ECU')
+    parser = argparse.ArgumentParser(description='Show what GDS knows about a vehicle module')
     parser.add_argument('-i', '--interactive-select', nargs='*', help='Prefill selections with indices', type=int, metavar='N')
     parser.add_argument('-k', '--kia', help='Use KIA vehicles', action='store_true')
-    parser.add_argument('--interface', default='can0', help='CAN interface name (default: can0)')
     return parser.parse_args()
 
 def _print (*args, indent: int = 0, **kwargs):
@@ -55,7 +55,7 @@ def print_module(module, ecu_element):
 			_print('- {} ({})'.format(function_declaration.description, function_declaration.index), indent=4)
 
 	_print('\n=== Current data function ===')
-	for data_node in [v for k, v in sorted(module.current_data.items())]:
+	for data_node in sorted(module.current_data, key=lambda x: (x.request_payload or '', x.position)):
 		_print('- {}: ({})'.format(data_node.name, data_node.index), indent=4)
 		_print('Payload: {}'.format(data_node.request_payload), indent=8)
 		_print('Response format: {}'.format(data_node.response_prefix), indent=8)
@@ -167,11 +167,7 @@ def main(args):
 		
 		
 		for dtc in module.dtcs:
-			dtc.description = (
-				get_from_collection(dtc.index, 'dtc')
-				or get_from_collection(dtc.header, 'dtc')
-				or 'No description found'
-			)
+			dtc.description = describe_dtc(dtc) or 'No description found'
 		for sf in module.communication_setup.supported_functions:
 			sf.description = get_message(sf.index, attribute='index')
 		

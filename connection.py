@@ -1,85 +1,388 @@
-import struct
-from gkbus.hardware import CanHardware
-from gkbus.transport import Kwp2000OverCanTransport
-from gkbus.protocol import kwp2000
-from data_types import Module, Dtc, Protocol
+"""Talking to a module: CAN and K-line KWP2000 through any gkbus adapter.
+
+The Tactrix OpenPort 2.0 is port 'j2534:openport'. gkbus ships its driver, on Windows
+nothing has to be installed.
+"""
+import logging
+import threading
+import time
+from collections.abc import Callable, Iterable
+
+from gkbus.device import find_device
+from gkbus.exceptions import ChannelException, GkbusException, TimeoutException
+from gkbus.protocol.kwp2000.kwp2000_negative_status import Kwp2000NegativeStatus
+from gkbus.transport import Kwp2000OverCanTransport, Kwp2000OverKLineTransport
+
+from data_types import ActuationTestNode, CurrentDataNode, Dtc, Module, Reading, RequestNode
 from dtc import decode_dtc_code, match_dtc
+from frames import Request
+
+logger = logging.getLogger(__name__)
+
+OPENPORT = 'j2534:openport'
+
+RESPONSE_PENDING = 0x78
+BUSY_REPEAT_REQUEST = 0x21
+#: services without side effects, safe to send again when the answer got lost
+READ_SERVICES = frozenset({0x01, 0x03, 0x12, 0x13, 0x17, 0x18, 0x1A, 0x21, 0x22, 0x3E})
+CONNECT_ATTEMPTS = 3
+
+
+class DiagnosticError(RuntimeError):
+    pass
+
+
+class NoResponseError(DiagnosticError):
+    pass
+
+
+class NegativeResponseError(DiagnosticError):
+    def __init__(self, service: int, code: int):
+        self.service, self.code = service, code
+        super().__init__('Module rejected service 0x{:02X}: {} (0x{:02X})'.format(
+            service, _status_text(code), code))
+
+
+def _status_text(code: int) -> str:
+    try:
+        return Kwp2000NegativeStatus(identifier=code).message or 'unknown reason'
+    except (KeyError, ValueError, AttributeError):
+        return 'unknown reason'
+
+
+class KLineTransport(Kwp2000OverKLineTransport):
+    """Some modules only accept frames with a separate length byte (80 28 F1 01 3E),
+    gkbus only uses those for long requests."""
+
+    length_byte = False
+
+    def build_payload(self, data: bytes) -> bytes:
+        if not self.length_byte or len(data) > 0xFF:
+            return super().build_payload(data)
+        frame = bytes([0x80, self.tx_id, self.rx_id, len(data)]) + data
+        return frame + bytes([self.calculate_checksum(frame)])
+
 
 class EcuConnection:
-    def __init__(self, module: Module, interface: str = 'can0'):
+    """All methods block and may be called from any thread, one request is on the bus at a time."""
+
+    def __init__(
+        self,
+        module: Module,
+        interface: str = OPENPORT,
+        device=None,
+        on_traffic: Callable[[str, bytes], None] | None = None,
+    ):
+        """
+        :param interface: gkbus port, e.g. j2534:openport, can0 or COM3. Not used if a device is given
+        :param device: gkbus device to use, it is left open on disconnect
+        :param on_traffic: called with 'TX' or 'RX' and the PDU
+        """
         self.module = module
         self.interface = interface
-        self.bus = None
+        self.transport = None
+        self._device = device
+        self._owns_device = device is None
+        self._on_traffic = on_traffic or (lambda direction, pdu: None)
+        self._lock = threading.RLock()
+        self.last_activity = 0.0
+
+    @property
+    def connected(self) -> bool:
+        return self.transport is not None
+
+    # connecting
 
     def connect(self) -> None:
-        cs = self.module.communication_setup
-
-        if cs.protocol in (Protocol.CAN, Protocol.ISO_15765):
-            self._connect_can()
-        elif cs.protocol in (Protocol.ISO_14230, Protocol.ISO_9141):
-            raise NotImplementedError(
-                f'K-line protocol {cs.protocol.name} not yet supported'
-            )
-        else:
-            raise NotImplementedError(f'Protocol {cs.protocol.name} not supported')
+        setup = self.module.communication_setup
+        if setup is None:
+            raise DiagnosticError('The definition has no communication setup')
+        if setup.unsupported_reason:
+            raise DiagnosticError(setup.unsupported_reason)
+        with self._lock:
+            try:
+                if self._device is None:
+                    self._device = find_device(self.interface)
+                attach = getattr(self._device, 'attach_module', None)
+                if attach is not None:  # the simulator has to know what to pretend to be
+                    attach(self.module)
+                if setup.is_can:
+                    self._connect_can()
+                else:
+                    self._connect_kline()
+            except GkbusException as e:
+                self._release()
+                raise DiagnosticError('Adapter error: {}'.format(e)) from e
+            except BaseException:
+                self._release()
+                raise
 
     def _connect_can(self) -> None:
-        cs = self.module.communication_setup
-        hardware = CanHardware(self.interface)
-        transport = Kwp2000OverCanTransport(hardware, tx_id=cs.tx_id, rx_id=cs.rx_id)
-        self.bus = kwp2000.Kwp2000Protocol(transport)
-        self.bus.init(
-            kwp2000.commands.StartCommunication(),
-            keepalive_command=kwp2000.commands.TesterPresent(
-                kwp2000.enums.ResponseType.NOT_REQUIRED
-            ),
-            keepalive_delay=1.5,
-        )
+        setup = self.module.communication_setup
+        self.transport = Kwp2000OverCanTransport(
+            self._device.canbus(), tx_id=setup.tx_id, rx_id=setup.rx_id, timeout=1)
+        self.transport.open()
+        self._start_session(setup.start_requests)
+
+    def _connect_kline(self) -> None:
+        setup = self.module.communication_setup
+        self.transport = KLineTransport(
+            self._device.kline(baudrate=10400), tx_id=setup.tx_id, rx_id=setup.rx_id, timeout=1)
+        wake_up = next((x for x in setup.start_requests if x.service == 0x81), None)
+        if wake_up is None:
+            wake_up = Request(b'\x81', setup.tx_id, setup.rx_id, self._default_length_byte)
+        others = [x for x in setup.start_requests if x is not wake_up]
+        for attempt in range(CONNECT_ATTEMPTS):
+            self.transport.length_byte = wake_up.length_byte
+            self._on_traffic('TX', wake_up.pdu)
+            self.transport.init(wake_up.pdu)
+            try:
+                self._start_session(others)
+                return
+            except NoResponseError:
+                if attempt == CONNECT_ATTEMPTS - 1:
+                    raise
+                time.sleep(0.5)  # the bus has to be idle for 300 ms before fast init
+
+    def _start_session(self, requests: list[Request]) -> None:
+        """Any answer, a refusal too, means that the module is there."""
+        answered = False
+        for request in [*requests, self._keepalive_request]:
+            try:
+                self.send(request)
+            except NegativeResponseError as e:
+                logger.info('%s', e)
+            answered = True
+        assert answered
+
+    @property
+    def _keepalive_request(self) -> Request:
+        setup = self.module.communication_setup
+        return setup.keepalive or Request(b'\x3E', setup.tx_id, setup.rx_id, self._default_length_byte)
+
+    @property
+    def _default_length_byte(self) -> bool:
+        setup = self.module.communication_setup
+        known = [*setup.start_requests, *([setup.keepalive] if setup.keepalive else []),
+                 *(x.request for x in self.module.current_data if x.request)]
+        return known[0].length_byte if known else False
 
     def disconnect(self) -> None:
-        if self.bus is not None:
-            self.bus.close()
-            self.bus = None
+        with self._lock:
+            if self.transport is not None:
+                for request in self.module.communication_setup.stop_requests:
+                    try:
+                        self.execute(request.pdu, request.length_byte, timeout=0.3, retries=0)
+                    except DiagnosticError:
+                        pass  # many modules just go quiet
+            self._release()
+
+    def _release(self) -> None:
+        transport, self.transport = self.transport, None
+        try:
+            if transport is not None:
+                transport.close()
+        except GkbusException as e:
+            logger.warning('Closing the channel failed: %s', e)
+        finally:
+            if self._owns_device and self._device is not None:
+                device, self._device = self._device, None
+                device.close()
+
+    # requests
+
+    def send(self, request: Request | RequestNode | None) -> bytes:
+        if isinstance(request, RequestNode):
+            request = request.request
+        if request is None:
+            raise DiagnosticError('The definition of this request is not usable')
+        if request.target != self.module.communication_setup.tx_id:
+            raise DiagnosticError('This request is meant for another module (0x{:X})'.format(request.target))
+        return self.execute(request.pdu, request.length_byte)
+
+    def execute(
+        self, pdu: bytes, length_byte: bool | None = None, timeout: float | None = None,
+        retries: int | None = None,
+    ) -> bytes:
+        """Send a request and return the positive response, service id included."""
+        with self._lock:
+            transport = self.transport
+            if transport is None:
+                raise DiagnosticError('Not connected')
+            if isinstance(transport, KLineTransport):
+                transport.length_byte = self._default_length_byte if length_byte is None else length_byte
+            if retries is None:
+                retries = 1 if pdu[0] in READ_SERVICES else 0
+            try:
+                for attempt in range(retries + 1):
+                    try:
+                        return self._exchange(transport, pdu, timeout or transport.timeout)
+                    except ChannelException as e:
+                        if attempt < retries:
+                            self._flush(transport)
+                            continue
+                        if isinstance(e, TimeoutException):
+                            raise NoResponseError(
+                                'No response from the module (request {})'.format(pdu.hex(' ').upper())) from e
+                        raise
+            except GkbusException as e:
+                raise NoResponseError('Communication failed: {}'.format(e)) from e
+            finally:
+                self.last_activity = time.monotonic()
+
+    def _exchange(self, transport, pdu: bytes, timeout: float) -> bytes:
+        busy_until = time.monotonic() + 3
+        while True:
+            self._on_traffic('TX', pdu)
+            transport.send_pdu(pdu)
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutException('No matching response')
+                response = transport.read_pdu(timeout=remaining)
+                if not response:
+                    continue
+                self._on_traffic('RX', response)
+                if response[0] == (pdu[0] + 0x40) & 0xFF:
+                    return response
+                if response[0] != 0x7F or len(response) < 3 or response[1] != pdu[0]:
+                    continue  # a late answer to something else
+                code = response[-1]
+                if code == RESPONSE_PENDING:
+                    deadline = time.monotonic() + 5
+                    continue
+                if code == BUSY_REPEAT_REQUEST and time.monotonic() < busy_until:
+                    time.sleep(0.1)
+                    break
+                raise NegativeResponseError(pdu[0], code)
+
+    @staticmethod
+    def _flush(transport) -> None:
+        reset = getattr(transport.channel, 'reset_buffers', None)
+        time.sleep(0.06)
+        if reset is not None:
+            reset()
+
+    def keep_alive(self) -> None:
+        try:
+            self.send(self._keepalive_request)
+        except NegativeResponseError:
+            pass
+
+    # functions
+
+    def read_identification(self) -> list[tuple[str, str]]:
+        """Names and values of what the definition can read. Unsupported ones are left out"""
+        results, responses = [], {}
+        for info in self.module.information:
+            pdu = info.node.request.pdu
+            if pdu not in responses:
+                try:
+                    responses[pdu] = self.send(info.node)
+                except NegativeResponseError:
+                    responses[pdu] = None
+            if responses[pdu] is not None:
+                results.append((info.name, info.decode(responses[pdu])))
+        return results
 
     def read_dtcs(self) -> list[Dtc]:
-        """Read DTCs from the connected ECU and return them matched
-        against the module's known DTC list."""
-        if self.bus is None:
-            raise RuntimeError('Not connected - call connect() first')
+        """Read DTCs from the module and match them against its known DTC list."""
+        readout = self.module.dtc_readout
+        if readout is None:
+            raise DiagnosticError('The definition does not say how to read DTCs')
+        found = {}
+        for node in self._own_requests(readout.requests):
+            for dtc in self._parse_dtcs(self.send(node), node):
+                found.setdefault(dtc.header, dtc)
+        return list(found.values())
 
-        cmd = kwp2000.commands.ReadDTCsByStatus(
-            status=kwp2000.enums.DtcStatus.REQUEST_IDENTIFIED_DTC_AND_STATUS,
-            group=kwp2000.enums.DtcGroup.ALL,
-        )
-        response = self.bus.execute(cmd).get_data()
+    def _parse_dtcs(self, response: bytes, node: RequestNode) -> Iterable[Dtc]:
+        readout = self.module.dtc_readout
+        record = readout.code_size + readout.status_size
+        start = max(readout.start_position - 1 - node.header_size, 1)
+        count = None
+        if node.request.service in (0x13, 0x18):
+            # these two always start with the number of DTCs
+            start, count = max(start, 2), response[1] if len(response) > 1 else 0
+        while start + record <= len(response) and (count is None or count > 0):
+            code = response[start:start + readout.code_size]
+            status = response[start + readout.code_size] if readout.status_size else None
+            start += record
+            count = None if count is None else count - 1
+            if not any(code):
+                continue  # padding
+            dtc = match_dtc(code, self.module)
+            if dtc is None:
+                name = decode_dtc_code(code) if len(code) == 2 else code.hex().upper()
+                dtc = Dtc(header=name, index=name, mask=None, freeze_index=None)
+            dtc.status = status
+            dtc.raw_code = int.from_bytes(code, 'big')
+            yield dtc
 
-        count = response[0]
-        found = []
-        for i in range(count):
-            offset = 1 + i * 3
-            code = decode_dtc_code(response[offset:offset + 2])
-            status = response[offset + 2]
-            matched = match_dtc(code, self.module)
-            if matched is not None:
-                found.append(matched)
-            else:
-                found.append(Dtc(
-                    header=code,
-                    index=code,
-                    mask=None,
-                    freeze_index='',
-                    description=None,
-                ))
-        return found
-    
-    def clear_dtcs(self):
-        """Clear DTCs from the connected ECU."""
-        if self.bus is None:
-            raise RuntimeError('Not connected - call connect() first')
+    def clear_dtcs(self) -> None:
+        if not self.module.clear_requests:
+            raise DiagnosticError('The definition does not say how to clear DTCs')
+        for node in self._own_requests(self.module.clear_requests):
+            self.send(node)
 
-        try:
-            cmd = kwp2000.commands.ClearDiagnosticInformation()
-            cmd.set_data(struct.pack('>H', kwp2000.enums.DtcGroup.ALL.value))
-            self.bus.execute(cmd).get_data()
-        except kwp2000.Kwp2000NegativeResponseException as e:
-            raise RuntimeError('ECU rejected clear request: {}'.format(e)) from e
+    def _own_requests(self, nodes: list[RequestNode]) -> list[RequestNode]:
+        """Some definitions contain leftover requests for other modules"""
+        address = self.module.communication_setup.tx_id
+        return [x for x in nodes if x.request.target == address] or nodes
+
+    def read_current_data(self, nodes: Iterable[CurrentDataNode]) -> dict[int, Reading | None]:
+        """Readings by id(node). Values sharing a request are read at once. None if the module
+        doesn't support the request or its answer is too short"""
+        groups: dict[Request, list[CurrentDataNode]] = {}
+        for node in nodes:
+            if node.request is not None:
+                groups.setdefault(node.request, []).append(node)
+        readings = {}
+        for request, members in groups.items():
+            try:
+                response = self.send(request)
+            except NoResponseError:
+                raise
+            except DiagnosticError as e:
+                logger.info('%s', e)
+                response = b''
+            for node in members:
+                readings[id(node)] = node.decode(response)
+        return readings
+
+    def start_actuation(self, test: ActuationTestNode) -> None:
+        self.send(test.start_request)
+
+    def stop_actuation(self, test: ActuationTestNode) -> None:
+        """Hand the output back to the module"""
+        for node in (test.stop_request, test.end_request):
+            if node is not None and node.request is not None:
+                self.send(node)
+
+    def check_actuation_conditions(self, test: ActuationTestNode) -> str | None:
+        """Compare what the module reports with the test's start condition.
+
+        :return: why the test must not run, None if nothing speaks against it
+        """
+        speed = self._read_named('Vehicle Speed')
+        if speed:
+            return 'The vehicle is moving ({:g} km/h)'.format(speed)
+        rpm = self._read_named('Engine Speed')
+        condition = test.start_condition.upper().replace(' ', '')
+        if rpm and 'ENG.OFF' in condition:
+            return 'This test needs the engine off, it is running at {:g} rpm'.format(rpm)
+        return None
+
+    def _read_named(self, name: str) -> float | None:
+        for node in self.module.current_data:
+            if node.name == name and node.request is not None:
+                try:
+                    reading = node.decode(self.send(node.request))
+                except NoResponseError:
+                    raise
+                except DiagnosticError:
+                    continue
+                if reading is not None and reading.value is not None:
+                    return reading.value
+        return None

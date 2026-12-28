@@ -1,0 +1,94 @@
+import glob
+import os
+import xml.etree.ElementTree as ET
+
+import pytest
+
+from data_types import ConversionBitfieldEnum, ConversionLinear, ConversionType, Module
+from definitions import load_definition, load_vehicle_list
+from dtc import decode_kwp_dtc_status
+from frames import parse_request, response_header_size
+from utils import DEFINITIONS_DIR
+
+
+@pytest.mark.parametrize('text, is_can, pdu, target, length_byte', [
+    ('8211F12101A6', False, '2101', 0x11, False),
+    ('8028F1022101BC', False, '2101', 0x28, True),
+    ('8028F1811A', False, '81', 0x28, True),   # length byte left out
+    ('07E0021090', True, '1090', 0x7E0, False),
+])
+def test_parse_request(text, is_can, pdu, target, length_byte):
+    request = parse_request(text, is_can)
+    assert (request.pdu.hex(), request.target, request.length_byte) == (pdu, target, length_byte)
+
+
+@pytest.mark.parametrize('text', ['', None, '82$$F12101CS', '07E00317$$$$', '8611F12101A6', '686AF1B1269A'])
+def test_unusable_requests(text):
+    assert parse_request(text, False) is None
+    assert parse_request(text, True) is None
+
+
+def test_response_header():
+    request = parse_request('8211F12101A6', False)
+    assert response_header_size('80F111XX61', request, False) == 4
+    assert response_header_size('XXF11161', request, False) == 3
+    assert response_header_size('07E861', parse_request('07E0022101', True), True) == 2
+
+
+def test_every_definition_loads():
+    count = 0
+    for path in glob.glob(os.path.join(glob.escape(DEFINITIONS_DIR), '*.xml')):
+        try:
+            root = ET.parse(path).getroot()
+        except (ET.ParseError, ValueError):
+            continue
+        if root.find('commset') is not None:
+            Module.from_xml(root)
+            count += 1
+    assert count > 2900
+
+
+def test_simk43_layout_matches_gkflasher():
+    """Positions and scalings GKFlasher uses on real SIMK43 ECUs (flasher/logging.py), 1-based after 61 01"""
+    nodes = {(x.name, x.unit): x for x in load_definition('EHSC').module.current_data if x.request.pdu == b'\x21\x01'}
+    for name, unit, position, size, factor, add in (
+        ('Engine Coolant Temperature Sensor', '°C', 4, 1, 0.75, -48),
+        ('Air Flow Rate from Mass Air Flow Sensor', 'kg/h', 15, 2, 0.03125, 0),
+        ('Engine Speed', 'RPM', 31, 2, 1, 0),
+        ('Battery Positive Voltage', 'V', 1, 1, 0.10159, 0),
+        ('CVVT Valve Duty', '%', 156, 2, 0.001526, 0),
+    ):
+        node = nodes[name, unit]
+        assert (node.offset, node.size) == (1 + position, size)
+        raw = 100
+        pdu = bytes(node.offset) + raw.to_bytes(size, 'big')
+        assert node.decode(pdu).value == pytest.approx(raw * factor + add)
+
+
+def test_nodes_sharing_a_byte_are_all_kept():
+    names = [x.name for x in load_definition('EHSC').module.current_data]
+    assert len(names) == 45
+    assert {'Cranking Signal', 'Closed Throttle Position', 'Part Load Status'} <= set(names)
+
+
+def test_conversions():
+    assert ConversionLinear(ConversionType.SIGNED, factor=0.5, add=1, signed=True).apply(b'\xFE') == -2
+    field = ConversionBitfieldEnum(bitmask=0x30, width=2, values=['a', 'b', 'c', 'd'])
+    assert field.label(field.apply(b'\x20')) == 'c'
+    fuel_system = ConversionBitfieldEnum(bitmask=0, width=9, values=['-', 'OPEN LOOP', 'CLSD LOOP'])
+    assert fuel_system.label(fuel_system.apply(b'\x02')) == 'CLSD LOOP'
+
+
+def test_kwp_status():
+    assert decode_kwp_dtc_status(0xE0) == ['Present', 'MIL on']
+    assert decode_kwp_dtc_status(0x20) == ['Stored']
+
+
+def test_coupe_gk_fl2_is_available():
+    vehicle = next(x for x in load_vehicle_list(False) if x.name == 'HD COUPE(GK)')
+    systems = vehicle.years['2007']['G 2.0 DOHC']
+    eobd = next(x for x in systems if x.name == 'Unleaded EOBD')
+    assert eobd.ecu_codes == ['ES1G', 'EHSC']
+    assert load_definition('ES1G').module.communication_setup.is_can
+    pins = {x: load_definition(x).module.communication_setup.kline_pin for x in ('EHSC', 'ABSK', 'BAGI')}
+    assert pins == {'EHSC': 7, 'ABSK': 8, 'BAGI': 12}  # as in the 2005-2008 wiring diagram

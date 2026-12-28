@@ -1,6 +1,7 @@
 
 import xml.etree.ElementTree as ET
 import glob, os
+from utils import DEFINITIONS_DIR, definition_path
 
 prefilled_interactive_selects = []
 
@@ -21,7 +22,7 @@ def interactive_select(table, prompt):
 
 
 def load_vehicles(use_kia: bool):
-    path = 'decrypted_xef/vehiclesdata_KME.xml' if use_kia else 'decrypted_xef/vehiclesdata_HME.xml'
+    path = definition_path('vehiclesdata_KME.xml' if use_kia else 'vehiclesdata_HME.xml')
     tree = ET.parse(path)
     return list(tree.getroot())
 
@@ -81,11 +82,11 @@ def select_ecu_element(use_kia: bool):
 
 def load_ecu (ecu_code: str):
 	print('Loading ECU code: {}'.format(ecu_code))
-	patterns = {'Exact Match': 'decrypted_xef/{}.xml', 
-			   'Largest DGN Suffix File': 'decrypted_xef/{}[DGN]0.xml', 
-			   'Wildcard': 'decrypted_xef/{}*.xml'}
+	patterns = {'Exact Match': '{}.xml', 
+			   'Largest DGN Suffix File': '{}[DGN]0.xml', 
+			   'Wildcard': '{}*.xml'}
 	for name, pattern in patterns.items():
-		files = glob.glob(pattern.format(ecu_code))
+		files = glob.glob(os.path.join(glob.escape(DEFINITIONS_DIR), pattern.format(ecu_code)))
 		if len(files) == 0:
 			continue
 		elif len(files) == 1:
@@ -94,7 +95,7 @@ def load_ecu (ecu_code: str):
 			file = max(files, key=lambda file: os.stat(file).st_size)
 		try:
 			tree = ET.parse(file)
-		except ET.ParseError:
+		except (ET.ParseError, ValueError): # ValueError - encodings expat does not know
 			print('File {} was found but failed to parse'.format(file))
 			continue
 		root = tree.getroot()

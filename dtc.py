@@ -69,18 +69,32 @@ def resolve_dtc_descriptions(dtcs, module):
             dtc.index = module_dtcs[dtc.header]
         try:
             dtc.description = dtc_table[dtc.index]
-        # Try suffixed variants
-        except (KeyError):
-            for key, desc in dtc_table.items():
-                if key.startswith(dtc.header + '-'):
-                    dtc.description = desc
-                    break
+        except KeyError:
+            dtc.description = describe_dtc(dtc) or None
     return dtcs
 
-def match_dtc(code: str, module) -> Dtc | None:
-    """Find a Dtc in the module's list matching this code."""
-    for dtc in module.dtcs:
-        if dtc.header == code:
-            # Return a copy so live scan data won't bleed back onto the module's static definitions
-            return copy.copy(dtc)
+def match_dtc(code: bytes, module) -> Dtc | None:
+    """Find a Dtc in the module's list matching the code bytes a module sent."""
+    raw = int.from_bytes(code, 'big')
+    header = decode_dtc_code(code) if len(code) == 2 else None
+    # what goes over the wire isn't always the standard encoding of the printed code
+    for matches in (lambda x: x.raw_code == raw, lambda x: x.header == header):
+        for dtc in module.dtcs:
+            if matches(dtc):
+                # Return a copy so live scan data won't bleed back onto the module's static definitions
+                return copy.copy(dtc)
     return None
+
+
+def decode_kwp_dtc_status(status: int) -> list[str]:
+    """Decode statusOfDTC of the KWP2000 services 0x13/0x18 (ISO 14230-3): bits 5-6 are the
+    storage state, bit 7 the warning lamp. This isn't the bit layout of UDS (decode_dtc_status)"""
+    state = ['Not detected', 'Stored', 'Intermittent', 'Present'][(status >> 5) & 0x3]
+    return [state, 'MIL on'] if status & 0x80 else [state]
+
+
+def describe_dtc(dtc) -> str:
+    """Description from GDS' DTC list, or an empty string"""
+    table = collections.get('dtc', {})
+    return table.get(dtc.index) or table.get(dtc.header) or next(
+        (text for key, text in table.items() if key.startswith(dtc.header + '-')), '')
