@@ -29,10 +29,15 @@ SIGNALS = {
 }
 
 
+#: fits a 2007 Coupe GK 2.0, the serial number is made up
+SIMULATED_VIN = b'KMHHN61DP7U000000'
+
+
 class SimulatedModule:
     def __init__(self, module: Module):
         self.module = module
         self.started = time.monotonic()
+        self.vin = SIMULATED_VIN
         self.requests: list[bytes] = []  # everything received, for tests
         known = [x for x in module.dtcs if x.raw_code]
         self.dtcs = [(x.raw_code, status) for x, status in zip(known[4::max(len(known) // 3, 1)], (0xE0, 0x20, 0x40))]
@@ -63,6 +68,8 @@ class SimulatedModule:
             return (positive + pdu[1:2] + text).ljust(size, b' ')
         if service == 0x81:
             return b'\xC1\xEF\x8F'
+        if pdu == b'\x1A\x90' and self.vin:
+            return b'\x5A\x90' + self.vin
         if service in (0x10, 0x30, 0x31, 0x32):
             return positive + pdu[1:2]
         if service in (0x20, 0x3E, 0x82):

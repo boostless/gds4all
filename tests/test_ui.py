@@ -5,6 +5,7 @@ import pytest
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QApplication
 
+from frames import Framing
 from ui import theme
 from ui.engine import SIMULATOR
 from ui.main_window import MainWindow
@@ -79,3 +80,20 @@ def test_scan_and_report(window):
     assert 'pin 8' in results['ESP'][2]
     assert results['BCM'][2] == 'OK'
     assert 'P0' in page.build_report()
+
+
+def test_detect_car(window, monkeypatch):
+    window.brand.setCurrentText('Kia')
+    asked = []
+    monkeypatch.setattr('ui.main_window.QInputDialog.getItem',
+                        lambda parent, title, text, items, *rest: (asked.append(items), (items[0], True))[1])
+    window.detect()
+    wait(lambda: asked and not window.connecting)
+    assert window._vehicle_name() == 'Hyundai HD COUPE(GK) 2007 G 2.0 DOHC'
+    assert window.tree.currentItem().text(0) == 'ES1G'  # the simulated ECU answers over CAN
+
+
+    flags = Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive
+    window.tree.setCurrentItem(window.tree.findItems('BCF1', flags)[0])
+    window._offer('KMHHN61DP7U000000', Framing.KWP)  # the same vehicle again, now over K-line
+    assert window.tree.currentItem().text(0) == 'EHSC'

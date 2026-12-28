@@ -13,6 +13,7 @@ from PySide6.QtCore import QObject, Signal
 from connection import DiagnosticError, EcuConnection
 from data_types import ActuationTestNode, CurrentDataNode, Module
 from simulator import SimulatedDevice
+from vehicle_id import identify
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,9 @@ class Engine(QObject):
     def scan(self, systems: list, port: str, progress: Callable[[Any], None], done, failed) -> None:
         self.cancel.clear()
         self.submit('Scanning the vehicle', lambda: self._scan(systems, port, progress), done, failed)
+
+    def identify(self, port: str, done, failed) -> None:
+        self.submit('Looking for the car', lambda: self._identify(port), done, failed)
 
     def shutdown(self) -> None:
         self.cancel.set()
@@ -245,6 +249,14 @@ class Engine(QObject):
         else:
             reason = 'STOP WAS NOT CONFIRMED, switch the ignition off. {}'.format(problem)
         self.actuation.emit(None, reason)
+
+    def _identify(self, port: str):
+        self._close('')
+        self._open_device(port)
+        try:
+            return identify(self._new_connection)
+        finally:
+            self._close_device()
 
     def _scan(self, systems: list, port: str, progress: Callable[[Any], None]) -> bool:
         """:param systems: [(System, [Definition])]. Reports a dict per system"""

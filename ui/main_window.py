@@ -1,18 +1,20 @@
 from gkbus.device import discover
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (
-    QComboBox, QDockWidget, QFormLayout, QLabel, QMainWindow, QMessageBox, QSizePolicy, QTabWidget, QToolBar,
+    QComboBox, QDockWidget, QFormLayout, QInputDialog, QLabel, QMainWindow, QMessageBox, QSizePolicy, QTabWidget, QToolBar,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from connection import OPENPORT
 from definitions import load_definition, load_vehicle_list
+from frames import Framing
 from ui import theme
 from ui.engine import SIMULATOR, Engine
 from ui.pages import (
     ActuationPage, DtcPage, FunctionsPage, LivePage, OverviewPage, ScanPage, TrafficPage, pin_warning,
 )
-from ui.widgets import button, label
+from ui.widgets import button, label, row
+from vehicle_id import Identification, VehicleMatch, clean_vin, decode_vin
 from version import __version__
 
 DEFAULT_VEHICLE = ('Hyundai', 'HD COUPE(GK)', '2007', 'G 2.0 DOHC')
@@ -101,6 +103,9 @@ class MainWindow(QMainWindow):
         self.tree = QTreeWidget(headerHidden=True)
         self.tree.currentItemChanged.connect(lambda item, _: self._module_selected(item))
         self.tree.itemDoubleClicked.connect(lambda item, _: self._candidates() and not self.online and self.toggle_connection())
+        self.detect_button = button('Detect car', self.detect)
+        self.detect_button.setToolTip('Read the VIN from the engine ECU. Ignition on.')
+        layout.addLayout(row(self.detect_button, button('Enter VIN…', self.enter_vin), None))
         layout.addLayout(form)
         layout.addWidget(label('Select a system to try each ECU it may have, or one ECU below it.', 'secondary'))
         layout.addWidget(self.tree, 1)
@@ -182,6 +187,61 @@ class MainWindow(QMainWindow):
 
     def _vehicle_name(self) -> str:
         return ' '.join(x.currentText() for x in (self.brand, self.model, self.year, self.engine_type))
+
+    def _select_vehicle(self, match: VehicleMatch) -> None:
+        self.brand.setCurrentText(match.brand)
+        for box, text in ((self.model, match.model), (self.year, match.year), (self.engine_type, match.engine)):
+            box.setCurrentIndex(box.findText(text))
+        self._load_systems()  # back to the engine, also if this vehicle was selected already
+
+    def _select_engine_ecu(self, framing: Framing) -> None:
+        """The ECU was reached one way, which rules out the ones that work the other way"""
+        item = self.tree.currentItem()
+        for i in range(item.childCount() if item else 0):
+            definition = load_definition(item.child(i).text(0))
+            if definition is not None and definition.module.communication_setup.framing == framing:
+                self.tree.setCurrentItem(item.child(i))
+                return
+
+    def detect(self) -> None:
+        self.connecting = True
+        self._update_state()
+        self.engine.identify(self.adapter.currentData(), self._detected, self._connect_failed)
+
+    def _detected(self, found: Identification) -> None:
+        self.connecting = False
+        self._update_state()
+        if found.vin:
+            self._offer(found.vin, found.framing)
+            return
+        text = 'The engine ECU answers over {}, but does not report a VIN.'.format(
+            'CAN' if found.framing == Framing.CAN else 'K-line')
+        if found.ids:
+            text += '\nIt identifies itself as {}.'.format(', '.join(found.ids))
+        self.enter_vin(text + '\n\n', found.framing)
+
+    def enter_vin(self, reason: str = '', framing: Framing | None = None) -> None:
+        text, accepted = QInputDialog.getText(self, 'Enter VIN', reason + 'VIN, as in the registration (17 characters):')
+        if not accepted:
+            return
+        vin = clean_vin(text)
+        if vin is None:
+            QMessageBox.warning(self, 'Enter VIN', 'That is not a VIN. It has 17 letters and digits, without I, O and Q.')
+            return
+        self._offer(vin, framing)
+
+    def _offer(self, vin: str, framing: Framing | None) -> None:
+        matches, exact = decode_vin(vin)
+        if not matches:
+            QMessageBox.information(self, 'Vehicle', 'VIN {}\n\nIt fits no vehicle in the list. Select it by hand.'.format(vin))
+            return
+        note = '' if exact else '\nPart of the VIN differs from what the list expects, so check this.'
+        names = [str(x) for x in matches]
+        name, accepted = QInputDialog.getItem(self, 'Vehicle', 'VIN {}{}\n\nUse this vehicle?'.format(vin, note), names, 0, False)
+        if accepted:
+            self._select_vehicle(matches[names.index(name)])
+            if framing is not None:
+                self._select_engine_ecu(framing)
 
     # modules
 

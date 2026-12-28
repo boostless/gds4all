@@ -29,7 +29,7 @@ Everything else [gkbus](https://github.com/Dante383/gkbus) supports shows up in 
 
 ## Using it
 
-1. Select make, model, year and engine, then a system. A system often lists several ECUs, as GDS doesn't know which one a car has. Selecting the system tries them in turn.
+1. Press "Detect car", which reads the VIN from the engine ECU, or "Enter VIN" if the ECU doesn't have one. Or select make, model, year and engine yourself. Then select a system. A system often lists several ECUs, as GDS doesn't know which one a car has. Selecting the system tries them in turn.
 2. Switch the ignition on and press Connect.
 
 | Tab | |
