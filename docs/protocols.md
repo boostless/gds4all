@@ -1,0 +1,101 @@
+# Protocols and definition format
+
+How sure a fact is:
+
+- **data**: checked by script across the definitions
+- **source**: documented by someone else, linked
+- **inferred**: our reading of the data, plausible but unconfirmed
+
+Nothing here has been confirmed on a car by this project.
+
+## Definitions
+
+`decrypted_xef/vehiclesdata_HME.xml` (Hyundai) and `_KME.xml` (Kia): model → year → engine → system → ECU codes. They also carry the VIN patterns `vehicle_id.py` uses. A code leads to `<code>.xml` or `<code>[DGN]0.xml`. The meaning of many attribute values is in `keyvalue.xml`, `keyvalueUnit.xml` and `add-ENG.xml`, names are in `dtc-ENG.xml`.
+
+2,907 definitions load, 2,316 of them use a supported protocol (data).
+
+### Positions
+
+GDS counts bytes from 1 in the whole frame, header included, two bytes for a CAN id. Offset into the PDU (service id = 0):
+
+- live data: `startpos + realpos - 2 - header`
+- DTCs, identification, special functions: `startpos - 1 - header`
+
+`header` is 2 for CAN and BCM, 3 for ISO 9141-2, and 3 or 4 for KWP2000 depending on whether the response pattern has a separate length byte (`response_header_size`). The result matches the table [GKFlasher](https://github.com/Dante383/GKFlasher) uses for SIMK43 ECUs, which is a test.
+
+### Conversions (`convrule`)
+
+| `convtype` | Meaning |
+|---|---|
+| 1 | `A * x + B`, unsigned |
+| 2 | `A * x + B`, signed |
+| 3 | Lookup in `Lut/<A>.lut`. `D` is the mask, `B` the width in bits, `C` the size in bytes. `B` = 9: index of the one bit that is set (inferred) |
+| 5, 10, 11 | `(A*x+B) % C`, `(A+x)/B`, `A/x+B` |
+| others | Not known, shown as hex |
+
+`floatrange`: 1 integer, 2 one decimal, 3 two, 7 three.
+
+## Transport
+
+| Framing | Example | Notes |
+|---|---|---|
+| CAN | `07E0 02 2101` | 500 kbit/s, ISO-TP by the adapter, pins 6 and 14 |
+| KWP2000 K-line | `82 11 F1 21 01 A6` | Fast init, 10400 baud. Some modules only take `80 28 F1 02 21 01 ..` with a length byte |
+| ISO 9141-2 | `68 6A F1 B1 0E 82` | 5-baud init at `initaddress`. Answers `48 6B <address> ..`. No length, a frame ends with a gap. Up to three DTCs per frame, more frames follow |
+| Bosch BCM | `04 EA 50 FF 2B 68` | No init. Length, `EA`, PDU, checksum. Answers start with `<length> EB` |
+
+ISO 9141-2 and the ABS, airbag and TCS details agree with [Dante383's notes](https://github.com/Dante383/cascade-rs/tree/main/protocol) from the Hi-Scan Pro firmware (source, derived in an emulator).
+
+DTC status of KWP2000 services 0x13/0x18: bits 5-6 are not detected / stored / intermittent / present, bit 7 is the warning lamp. This isn't the UDS layout that `decode_dtc_status` has (source, same notes).
+
+### OpenPort 2.0
+
+- gkbus ships the [openport-j2534](https://github.com/bisak/openport-j2534) driver, nothing has to be installed on Windows.
+- K-line data only on pins 7 and 15, no pin switching. Other pins need an adapter lead (source).
+- It may pulse the L-line (pin 15) during initialization. The driver's author hasn't measured it. On the GK that pin switches a relay, so ISO 9141-2 and BCM connect with `K_LINE_ONLY`, and KWP2000 uses it on the second of three attempts.
+
+## OBD pins of the Coupe GK, 2005-2008
+
+| Pin | Use |
+|---|---|
+| 6, 14 | CAN |
+| 7 | K-line: engine, transmission, immobilizer, BCM |
+| 8 | K-line: ABS/ESP |
+| 12 | K-line: airbag |
+| 1 | K-line: headlight levelling (inferred from the channel) |
+| 15 | [Relay in the BCM](https://opengk.org/index.php?title=L-line): grounded sends the K-line to the BCM, open to the ECU |
+
+8 and 12 are from a wiring diagram in the Hi-Scan kit and from the [OpenGK wiki](https://opengk.org/index.php?title=Data_link_connector_(OBD2)). The mapping from GDS' `k_linech` to pins (`KLINE_CHANNEL_PINS`) was found by comparing the systems on each channel with Hyundai's pin table: channels 4 to 10 are pins 7 to 13.
+
+## ECUs of the 2007 Coupe 2.0
+
+| System | Candidates |
+|---|---|
+| Engine, EOBD | `ES1G` (CAN 7E0/7E8) or `EHSC` (K-line 0x11). Not known which one the target car has |
+| ABS/ESP | `ABSK` (KWP2000, 0x28) or `ABS9` (ISO 9141-2, init 0x30) |
+| Airbag | `BAGI` (KWP2000, 0x58) or `BAG5` (ISO 9141-2, init 0x36) |
+| BCM | `BCF1` or `BCM0` |
+
+GK from 2002 to 2006: the same families, engine always on K-line. RC (1997-2001) engines mostly use `SIEMENS_DUPLEX`, which isn't supported, nor is anything in the S-Coupe (data).
+
+VIN: `1A 90`, as GKFlasher reads it. Engine software version: `1A 8D`.
+
+## Ignition test
+
+Step 1 of special function 53000 lists software versions, the steps from 4 on hold memory addresses. GDS doesn't say which belongs to which. They match by position (inferred): in all 86 definitions both lists have the same length, and of 103 versions only 5 lead to different addresses in different places. A version listed twice with different addresses in one definition is refused.
+
+## Bosch BCM
+
+PDU commands: `50 <address>` reads a byte, `51 <address> <value>` writes one, `52 23 45 00` starts, `60 01` ends.
+
+**Variant byte:** GDS reads `0843` (`0834` in the oldest definitions) and expects `AA` for `BCF1G0` and `55` for `BCF1N0`. The [wiki](https://opengk.org/index.php?title=Body_Control_Module) describes an EEPROM flag at `0x34`: `55` on 2.0 cars with SMARTRA, `AA` on the V6. That both are the same thing is inferred, so a 2.0 should report `55`.
+
+**Output tests** (inferred): three bytes per group of signals. For the left turn signal lamp:
+
+| Address | Meaning | On | Off |
+|---|---|---|---|
+| `FF00` | State | read | read |
+| `FF02` | Which bits to force | `51 FF02 10` | `51 FF02 00` |
+| `FF01` | Values to force | `51 FF01 10` | |
+
+30 of 32 tests in `BCF1G0` and 26 of 28 in `BCF1N0` have exactly this shape. The crash signal and room lamp don't and are left out, the starter inhibit relay is left out by name. `BCM0D0/G0/N0` have irregular values that look like placeholders and no variant byte to check, so they stay locked.

@@ -44,6 +44,12 @@ Everything else [gkbus](https://github.com/Dante383/gkbus) supports shows up in 
 | Car test | Read everything there is and record it to a file, which can be played back later without the car |
 | Traffic | Everything sent and received, and raw requests |
 
+### First time on a car
+
+Nobody has reported back from a real car yet, so start with the **Car test**: ignition on, engine off, press "Start car test…" and choose where to save. It only reads and takes a few minutes. It is normal that some ECUs don't answer, as GDS lists several candidates per system and a car has one of them. "Include other K-line pins" is for an adapter lead, see Limits.
+
+If something doesn't work, the saved `.jsonl` file shows why. The serial number of the VIN is blanked out in it.
+
 Actuation tests are refused while the vehicle moves, or when the engine runs and the test needs it off, as far as the module reports speed and rpm. This is no replacement for looking at the car.
 
 ### Limits
@@ -63,6 +69,8 @@ Actuation tests are refused while the vehicle moves, or when the engine runs and
 - `-i` `--interactive-select` prefills the selections with indices, `-k` `--kia` uses Kia vehicles
 
 ## Development
+
+[AGENTS.md](AGENTS.md) describes the code and its rules, [docs/protocols.md](docs/protocols.md) the definition format and protocols, [docs/status.md](docs/status.md) what is open.
 
 `python -m pip install -r requirements-build.txt`, then `python -m pytest tests`. The tests run the whole program against the simulator.
 
