@@ -2,7 +2,7 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from xml.etree.ElementTree import Element
-from frames import Request, parse_request, response_header_size
+from frames import BCM_MODULE, BCM_TESTER, ISO9141_HEADER, Framing, Request, parse_request, response_header_size
 from utils import _get, get_message, get_lookup_table, get_from_collection
 
 class ConversionType(Enum):
@@ -186,15 +186,18 @@ class RequestNode(GdsDataClass):
 	header_size: int = field(default=0, repr=False) # bytes before the PDU in GDS' positions
 
 	@classmethod
-	def _from_xml (cls, node: Element, is_can: bool = True):
-		request = parse_request(node.get('request'), is_can)
+	def _from_xml (cls, node: Element, framing: Framing | None = Framing.CAN):
+		request = parse_request(node.get('request'), framing)
 		return cls(
 			request_payload=node.get('request'),
 			response_prefix=node.get('response'),
 			index=node.get('index'),
 			request=request,
-			header_size=response_header_size(node.get('response'), request, is_can),
+			header_size=response_header_size(node.get('response'), request, framing),
 		)
+
+#: what tests are made of: sessions and output control. Not security access or writing data
+ACTUATION_SERVICES = frozenset({0x08, 0x10, 0x20, 0x30, 0x31, 0x32, 0x3E, 0xA0, 0xBF})
 
 @dataclass
 class ActuationTestNode(GdsDataClass):
@@ -209,14 +212,21 @@ class ActuationTestNode(GdsDataClass):
 	request_time: int
 	repeat: bool # the start request has to be repeated to keep the output on
 
-	start_request: RequestNode
-	stop_request: RequestNode
-	end_request: RequestNode
+	start_requests: list[RequestNode] # sent in this order, e.g. open a session, then switch the output
+	stop_requests: list[RequestNode]
 
 	# compid: str ??
 
 	def __repr__ (self) -> str:
-		return('ActuationTestNode(i={}, name=\'{}\', start_condition=\'{}\', start_payload={})'.format(self.index, self.name, self.start_condition, self.start_request.request_payload))
+		return('ActuationTestNode(i={}, name=\'{}\', start_condition=\'{}\', start_payload={})'.format(self.index, self.name, self.start_condition, ' '.join(x.request_payload for x in self.start_requests)))
+
+	@property
+	def runnable (self) -> bool:
+		"""Whether it can be started and, as important, stopped again"""
+		return all(
+			x and all(n.request is not None and n.request.service in ACTUATION_SERVICES for n in x)
+			for x in (self.start_requests, self.stop_requests)
+		)
 
 @dataclass
 class Dtc(GdsDataClass):
@@ -296,6 +306,13 @@ class SupportedFunction(GdsDataClass):
 #: compared with the pin table of Hyundai's 16 pin DLC cable (Hi-Scan Pro operation guide) - TCU 1,
 #: ECS 3, engine 7, ABS 8, ASC 9, A/C 11, airbag 12. Channels without such a match are left out
 KLINE_CHANNEL_PINS = {0x0001: 1, 0x0004: 3, 0x0010: 7, 0x0020: 8, 0x0040: 9, 0x0100: 11, 0x0200: 12}
+#: the same for the L-line. It follows the K-line numbering, channel 12 is pin 15
+LLINE_PIN_15 = 0x1000
+
+#: what may be sent just to connect: sessions and reads. Some definitions also switch outputs or start
+#: routines there, which looking at a module must not do
+CONNECT_SERVICES = frozenset({0x01, 0x10, 0x1A, 0x21, 0x22, 0x3E, 0x81, 0xA1, 0xB1})
+DISCONNECT_SERVICES = frozenset({0x20, 0x82})
 
 @dataclass
 class CommunicationSetup(GdsDataClass):
@@ -310,20 +327,25 @@ class CommunicationSetup(GdsDataClass):
 	stop_requests: list[Request] = field(default_factory=list)
 	keepalive: Request | None = None
 	kline_channel: int | None = None
+	framing: Framing | None = None
+	init_addresses: list[int] = field(default_factory=list) # ISO 9141-2 5-baud init
+	ground_pin_15: bool = False # switches the K-line to the BCM
 
 	@property
 	def is_can (self) -> bool:
-		return self.protocol in (Protocol.CAN, Protocol.ISO_15765)
+		return self.framing == Framing.CAN
 
 	@property
 	def is_kline (self) -> bool:
-		return self.protocol == Protocol.ISO_14230
+		return self.framing in (Framing.KWP, Framing.ISO9141, Framing.BCM)
 
 	@property
 	def unsupported_reason (self) -> str | None:
 		"""Why we can't talk to this module, None if we can"""
-		if not (self.is_can or self.is_kline):
+		if self.framing is None:
 			return 'Protocol {} is not implemented'.format(self.protocol_name)
+		if self.framing == Framing.ISO9141 and not self.init_addresses:
+			return 'The definition has no address for the 5-baud init'
 		if self.tx_id is None or self.rx_id is None:
 			return 'The definition has no usable module address'
 		return None
@@ -357,21 +379,21 @@ class Module(GdsDataClass):
 			protocol = Protocol(int(protocol_id, 16))
 		except ValueError:
 			protocol = None
-		is_can = protocol in (Protocol.CAN, Protocol.ISO_15765)
+		framing = _find_framing(protocol, ecu)
 
 		def requests (path: str) -> list[Request]:
-			parsed = [parse_request(x.get('request'), is_can) for x in commset.findall(path)]
+			parsed = [parse_request(x.get('request'), framing) for x in commset.findall(path)]
 			return [x for x in parsed if x is not None]
 
 		start_requests = requests('startcomm/requestnode')
 		keepalive = requests('acknowledge')
 
 		tx_id = rx_id = None
-		if is_can:
+		if framing == Framing.CAN:
 			# testerid and moduleid are unreliable, the frames themselves aren't
 			nodes = [*commset.findall('startcomm/requestnode'), *commset.findall('acknowledge')]
 			for node in nodes:
-				request = parse_request(node.get('request'), True)
+				request = parse_request(node.get('request'), framing)
 				if request is None:
 					continue
 				tx_id = request.target
@@ -380,7 +402,11 @@ class Module(GdsDataClass):
 				except ValueError:
 					rx_id = tx_id + 8
 				break
-		elif protocol == Protocol.ISO_14230:
+		elif framing == Framing.ISO9141:
+			tx_id, rx_id = ISO9141_HEADER[1], ISO9141_HEADER[2]
+		elif framing == Framing.BCM:
+			tx_id, rx_id = BCM_TESTER, BCM_MODULE
+		elif framing == Framing.KWP:
 			known = [*start_requests, *keepalive]
 			tx_id = known[0].target if known else _get(commset, 'moduleid', cast_to=int, cast_args=(16,))
 			rx_id = known[0].source if known else _get(commset, 'testerid', cast_to=int, cast_args=(16,))
@@ -395,8 +421,11 @@ class Module(GdsDataClass):
 			supported_functions=[
 				SupportedFunction(index=_get(x, 'index')) for x in commset.findall('funcsupport/function')
 			],
-			start_requests=start_requests,
-			stop_requests=requests('commdown/requestnode'),
+			start_requests=[x for x in start_requests if framing == Framing.BCM or x.service in CONNECT_SERVICES],
+			framing=framing,
+			init_addresses=[x for x in (_get(n, 'address', cast_to=int, cast_args=(16,)) for n in commset.findall('initaddress/initaddressvalue')) if x is not None],
+			ground_pin_15=framing == Framing.BCM and hardware is not None and _get(hardware, 'l_linech', cast_to=int, cast_args=(16,)) == LLINE_PIN_15,
+			stop_requests=[x for x in requests('commdown/requestnode') if framing == Framing.BCM or x.service in DISCONNECT_SERVICES],
 			keepalive=keepalive[0] if keepalive else None,
 			kline_channel=_get(hardware, 'k_linech', cast_to=int, cast_args=(16,)) if hardware is not None else None,
 		)
@@ -427,7 +456,7 @@ class Module(GdsDataClass):
 		return ConversionFormula(type=kind, a=number('A'), b=number('B'), c=number('C'))
 
 	@classmethod
-	def _build_current_data (cls, ecu: Element, is_can: bool) -> list[CurrentDataNode]:
+	def _build_current_data (cls, ecu: Element, framing: Framing | None) -> list[CurrentDataNode]:
 		nodes = []
 		for node in ecu.findall('currentdata/currentdatanode'):
 			rule = node.find('convrule')
@@ -438,7 +467,7 @@ class Module(GdsDataClass):
 				continue
 
 			index = _get(node, 'index')
-			request = parse_request(node.get('requestcode'), is_can)
+			request = parse_request(node.get('requestcode'), framing)
 			nodes.append(CurrentDataNode(
 				index=index,
 				name=get_from_collection(index, 'currentdata') or 'Unnamed parameter {}'.format(index),
@@ -455,17 +484,16 @@ class Module(GdsDataClass):
 				decimal_points={'1': 0, '2': 1, '3': 2, '7': 3}.get(_get(node, 'floatrange'), 2),
 				conversion=cls._build_conversion(rule),
 				request=request,
-				offset=start + position - 2 - response_header_size(node.get('response'), request, is_can),
+				offset=start + position - 2 - response_header_size(node.get('response'), request, framing),
 			))
 		return nodes
 
 	@staticmethod
-	def _build_actuation_tests (ecu: Element, is_can: bool) -> list[ActuationTestNode]:
+	def _build_actuation_tests (ecu: Element, framing: Framing | None) -> list[ActuationTestNode]:
 		tests = []
 		for node in ecu.findall('actuationtest/actuationtestnode'):
-			def request (name: str) -> RequestNode | None:
-				element = node.find(name + '/requestnode')
-				return RequestNode.from_xml(element, is_can) if element is not None else None
+			def requests (name: str) -> list[RequestNode]:
+				return [RequestNode.from_xml(x, framing) for x in node.findall(name + '/requestnode') if x.get('request')]
 
 			index = _get(node, 'index')
 			tests.append(ActuationTestNode(
@@ -477,21 +505,20 @@ class Module(GdsDataClass):
 				time=get_message(_get(node, 'actuationtesttime'), 'actuationtesttime'),
 				request_time=_get(node, 'requesttime', cast_to=int),
 				repeat=_get(node, 'requestcondition') == '1',
-				start_request=request('starttest'),
-				stop_request=request('stoptest'),
-				end_request=request('endtest'),
+				start_requests=requests('starttest'),
+				stop_requests=requests('stoptest') + requests('endtest'),
 			))
 		return tests
 
 	@staticmethod
-	def _build_information (ecu: Element, is_can: bool) -> list[InfoNode]:
+	def _build_information (ecu: Element, framing: Framing | None) -> list[InfoNode]:
 		information = []
 		for node in ecu.findall('ecuinfo/ecuinfonode'):
 			element = node.find('requestnode')
 			start, size = _get(node, 'startpos', cast_to=int), _get(node, 'readno', cast_to=int)
 			if element is None or not start or not size:
 				continue
-			request = RequestNode.from_xml(element, is_can)
+			request = RequestNode.from_xml(element, framing)
 			if request.request is None:
 				continue
 			information.append(InfoNode(
@@ -504,11 +531,11 @@ class Module(GdsDataClass):
 		return information
 
 	@staticmethod
-	def _build_dtc_readout (ecu: Element, is_can: bool) -> DtcReadout | None:
+	def _build_dtc_readout (ecu: Element, framing: Framing | None) -> DtcReadout | None:
 		section = ecu.find('dtc')
 		if section is None:
 			return None
-		requests = [RequestNode.from_xml(x, is_can) for x in section.findall('requestcodetree/requestnode')]
+		requests = [RequestNode.from_xml(x, framing) for x in section.findall('requestcodetree/requestnode')]
 		requests = [x for x in requests if x.request is not None]
 		if not requests:
 			return None
@@ -522,18 +549,32 @@ class Module(GdsDataClass):
 	@classmethod
 	def _from_xml (cls, ecu: Element) -> 'Module':
 		setup = cls._build_communication_setup(ecu)
-		is_can = setup is not None and setup.is_can
-		clear = [RequestNode.from_xml(x, is_can) for x in ecu.findall('erasememory/requestnode')]
+		framing = setup.framing if setup is not None else None
+		clear = [RequestNode.from_xml(x, framing) for x in ecu.findall('erasememory/requestnode')]
 		return cls(
 			system_id=ecu.get('systemid'),
 			dtcs=[Dtc.from_xml(x) for x in ecu.findall('dtc/dtcitemtree')],
-			dtc_readout=cls._build_dtc_readout(ecu, is_can),
+			dtc_readout=cls._build_dtc_readout(ecu, framing),
 			clear_requests=[x for x in clear if x.request is not None],
 			communication_setup=setup,
-			current_data=cls._build_current_data(ecu, is_can),
-			actuation_tests=cls._build_actuation_tests(ecu, is_can),
-			information=cls._build_information(ecu, is_can),
+			current_data=cls._build_current_data(ecu, framing),
+			actuation_tests=cls._build_actuation_tests(ecu, framing),
+			information=cls._build_information(ecu, framing),
 		)
+
+def _find_framing (protocol: Protocol | None, ecu: Element) -> Framing | None:
+	"""None if we can't talk to it. Protocol ids alone don't tell the old K-line protocols apart"""
+	if protocol in (Protocol.CAN, Protocol.ISO_15765):
+		return Framing.CAN
+	if protocol == Protocol.ISO_14230:
+		return Framing.KWP
+	requests = [x.get('requestcode') for x in ecu.findall('currentdata/currentdatanode')]
+	requests += [x.get('request') for x in ecu.findall('dtc/requestcodetree/requestnode')]
+	if protocol == Protocol.ISO_9141_2 and any(parse_request(x, Framing.ISO9141) for x in requests):
+		return Framing.ISO9141
+	if protocol in (Protocol.BOSCH_BCM, Protocol.ISO_9141) and any(parse_request(x, Framing.BCM) for x in requests):
+		return Framing.BCM
+	return None
 
 def _clean_unit (unit: str) -> str:
 	return {"'C": '°C', "'F": '°F', "'": '°', '0': ''}.get(unit, unit)

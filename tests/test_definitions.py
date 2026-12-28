@@ -7,45 +7,52 @@ import pytest
 from data_types import ConversionBitfieldEnum, ConversionLinear, ConversionType, Module
 from definitions import load_definition, load_vehicle_list
 from dtc import decode_kwp_dtc_status
-from frames import parse_request, response_header_size
+from frames import Framing, parse_request, response_header_size
 from utils import DEFINITIONS_DIR
 
 
-@pytest.mark.parametrize('text, is_can, pdu, target, length_byte', [
-    ('8211F12101A6', False, '2101', 0x11, False),
-    ('8028F1022101BC', False, '2101', 0x28, True),
-    ('8028F1811A', False, '81', 0x28, True),   # length byte left out
-    ('07E0021090', True, '1090', 0x7E0, False),
+@pytest.mark.parametrize('text, framing, pdu, target, length_byte', [
+    ('8211F12101A6', Framing.KWP, '2101', 0x11, False),
+    ('8028F1022101BC', Framing.KWP, '2101', 0x28, True),
+    ('8028F1811A', Framing.KWP, '81', 0x28, True),   # length byte left out
+    ('07E0021090', Framing.CAN, '1090', 0x7E0, False),
+    ('686AF1B10E82', Framing.ISO9141, 'b10e', 0x6A, False),
+    ('04EA50FF2B68', Framing.BCM, '50ff2b', 0xEA, False),
 ])
-def test_parse_request(text, is_can, pdu, target, length_byte):
-    request = parse_request(text, is_can)
+def test_parse_request(text, framing, pdu, target, length_byte):
+    request = parse_request(text, framing)
     assert (request.pdu.hex(), request.target, request.length_byte) == (pdu, target, length_byte)
 
 
 @pytest.mark.parametrize('text', ['', None, '82$$F12101CS', '07E00317$$$$', '8611F12101A6', '686AF1B1269A'])
 def test_unusable_requests(text):
-    assert parse_request(text, False) is None
-    assert parse_request(text, True) is None
+    assert all(parse_request(text, x) is None for x in Framing if x != Framing.ISO9141)
+    assert parse_request('686AF1B10E83', Framing.ISO9141) is None  # wrong checksum
 
 
 def test_response_header():
-    request = parse_request('8211F12101A6', False)
-    assert response_header_size('80F111XX61', request, False) == 4
-    assert response_header_size('XXF11161', request, False) == 3
-    assert response_header_size('07E861', parse_request('07E0022101', True), True) == 2
+    request = parse_request('8211F12101A6', Framing.KWP)
+    assert response_header_size('80F111XX61', request, Framing.KWP) == 4
+    assert response_header_size('XXF11161', request, Framing.KWP) == 3
+    assert response_header_size('07E861', parse_request('07E0022101', Framing.CAN), Framing.CAN) == 2
 
 
 def test_every_definition_loads():
-    count = 0
+    count = supported = 0
     for path in glob.glob(os.path.join(glob.escape(DEFINITIONS_DIR), '*.xml')):
         try:
             root = ET.parse(path).getroot()
         except (ET.ParseError, ValueError):
             continue
         if root.find('commset') is not None:
-            Module.from_xml(root)
+            setup = Module.from_xml(root).communication_setup
             count += 1
-    assert count > 2900
+            supported += setup.unsupported_reason is None
+            if setup.framing in (Framing.CAN, Framing.KWP):
+                # connecting must not switch outputs, start routines or ask for access
+                assert all(x.service in (0x10, 0x1A, 0x21, 0x22, 0x3E, 0x81) for x in setup.start_requests)
+                assert all(x.service in (0x20, 0x82) for x in setup.stop_requests)
+    assert count > 2900 and supported > 2300
 
 
 def test_simk43_layout_matches_gkflasher():

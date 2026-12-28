@@ -10,6 +10,7 @@ from xml.etree.ElementTree import Element
 
 from connection import DiagnosticError, EcuConnection, NegativeResponseError
 from data_types import RequestNode
+from frames import Framing
 from utils import _get, get_message
 
 EXIT_STEP = 10000
@@ -67,18 +68,18 @@ class SpecialFunction:
         return None
 
 
-def load_special_functions(ecu: Element, is_can: bool) -> list[SpecialFunction]:
+def load_special_functions(ecu: Element, framing: Framing | None) -> list[SpecialFunction]:
     functions = []
     for node in ecu.findall('addfunction'):
         name = get_message(node.get('fuctionindex'), 'index').strip(' :')
         description = get_message(node.get('fuctiondesc'), 'fuctiondesc').strip()
-        steps = {x.number: x for x in (_parse_step(s, is_can) for s in node.findall('step'))}
+        steps = {x.number: x for x in (_parse_step(s, framing) for s in node.findall('step'))}
         functions.append(SpecialFunction(
             name or description or 'Unnamed function', description, steps, min(steps, default=1)))
     return functions
 
 
-def _parse_step(element: Element, is_can: bool) -> Step:
+def _parse_step(element: Element, framing: Framing | None) -> Step:
     problem, texts, requests = None, [], []
     for message in element.findall('message'):
         texts.append(get_message(message.get('messageindex'), 'messageindex'))
@@ -92,7 +93,7 @@ def _parse_step(element: Element, is_can: bool) -> Step:
             payload = item.get('requestvalue')
             if payload in ('0', '', None):
                 continue
-            node = RequestNode.from_xml(_request_element(payload, item), is_can)
+            node = RequestNode.from_xml(_request_element(payload, item), framing)
             if node.request is None or node.request.service not in SAFE_SERVICES:
                 problem = 'the request {} is not supported'.format(payload)
                 continue

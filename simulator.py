@@ -10,6 +10,7 @@ from gkbus.channel import CanChannel, IsoTpLink, KLineChannel
 from gkbus.exceptions import ChannelException, TimeoutException
 
 from data_types import ConversionBitfieldEnum, ConversionLinear, Module
+from frames import BCM_MODULE, ISO9141_HEADER, ISO9141_RESPONSE, Framing, checksum
 
 #: name: (base, swing, period in seconds) in physical units
 SIGNALS = {
@@ -36,9 +37,15 @@ class SimulatedModule:
         known = [x for x in module.dtcs if x.raw_code]
         self.dtcs = [(x.raw_code, status) for x, status in zip(known[4::max(len(known) // 3, 1)], (0xE0, 0x20, 0x40))]
 
+    @property
+    def framing(self) -> Framing:
+        return self.module.communication_setup.framing
+
     def answer(self, pdu: bytes) -> bytes:
         self.requests.append(pdu)
         service = pdu[0]
+        if self.framing == Framing.BCM:
+            return self._bcm(pdu)
         positive = bytes([(service + 0x40) & 0xFF])
         readout = self.module.dtc_readout
         if readout and any(x.request.pdu == pdu for x in readout.requests):
@@ -62,12 +69,18 @@ class SimulatedModule:
             return positive
         return bytes([0x7F, service, 0x11])
 
+    def _bcm(self, pdu: bytes) -> bytes:
+        nodes = [x for x in self.module.current_data if x.request and x.request.pdu == pdu]
+        if nodes:
+            return self._current_data(b'\x56' + pdu[1:3], nodes)
+        return bytes([pdu[0] + 6]) + pdu[1:3] + b'\xAA' if pdu[0] == 0x50 else bytes([pdu[0] + 1])
+
     def _dtcs(self, positive: bytes, service: int) -> bytes:
         readout = self.module.dtc_readout
         records = b''.join(
             code.to_bytes(readout.code_size, 'big') + bytes([status]).ljust(readout.status_size, b'\0')[:readout.status_size]
             for code, status in self.dtcs)
-        if service in (0x13, 0x18):
+        if service in (0x13, 0x18) and self.framing != Framing.ISO9141:
             return positive + bytes([len(self.dtcs)]) + records
         offset = max(readout.start_position - 1 - readout.requests[0].header_size, 1)
         return positive.ljust(offset, b'\0') + records
@@ -91,6 +104,7 @@ class SimulatedModule:
             else:
                 raw = limit // 3
             data[node.offset:node.offset + node.size] = raw.to_bytes(node.size, 'big')
+        header = header[:min(x.offset for x in nodes)]
         data[:len(header)] = header
         return bytes(data)
 
@@ -148,6 +162,54 @@ class SimulatedKLineChannel(KLineChannel):
         return response + bytes([sum(response) & 0xFF])
 
 
+class SimulatedFrameChannel:
+    """Whole ISO 9141-2 or BCM frames, see legacy_kline.KLineOnlyChannel"""
+
+    def __init__(self, ecu: SimulatedModule):
+        self.ecu, self._opened, self._awake, self._frames = ecu, False, False, []
+
+    def open(self) -> None:
+        self._opened = True
+
+    def is_open(self) -> bool:
+        return self._opened
+
+    def close(self) -> None:
+        self._opened = self._awake = False
+
+    def reset_buffers(self) -> None:
+        self._frames = []
+
+    def five_baud_init(self, address: int) -> bytes:
+        if address != self.ecu.module.communication_setup.init_addresses[-1]:
+            raise TimeoutException('simulated timeout')
+        self._awake = True
+        return b'\x08\x08'
+
+    def write(self, frame: bytes) -> int:
+        time.sleep(0.03)
+        if checksum(frame[:-1]) != frame[-1]:
+            return len(frame)
+        if self.ecu.framing == Framing.BCM:
+            answer = self.ecu.answer(frame[2:-1])
+            self._add(bytes([len(answer) + 1, BCM_MODULE]) + answer)
+        elif self._awake and frame[:3] == ISO9141_HEADER:
+            answer = self.ecu.answer(frame[3:-1])
+            size = 7 if answer[0] == 0x43 else len(answer)  # three codes per frame
+            header = ISO9141_RESPONSE + bytes([self.ecu.module.communication_setup.init_addresses[-1]])
+            for start in range(1, max(len(answer), 2), size - 1 or 1):
+                self._add(header + answer[:1] + answer[start:start + size - 1].ljust(size - 1, b'\0'))
+        return len(frame)
+
+    def _add(self, frame: bytes) -> None:
+        self._frames.append(frame + bytes([checksum(frame)]))
+
+    def read_frame(self, timeout: float) -> bytes:
+        if not self._frames:
+            raise TimeoutException('simulated timeout')
+        return self._frames.pop(0)
+
+
 class _Link(IsoTpLink):
     def __init__(self, ecu: SimulatedModule, tx_id: int, rx_id: int):
         super().__init__(tx_id, rx_id)
@@ -203,6 +265,7 @@ class SimulatedDevice:
     def __init__(self):
         self.ecu: SimulatedModule | None = None
         self._ecus: dict[str, SimulatedModule] = {}
+        self.grounded: set[int] = set()
 
     def attach_module(self, module: Module) -> None:
         self.ecu = self._ecus.setdefault(module.system_id, SimulatedModule(module))
@@ -213,6 +276,16 @@ class SimulatedDevice:
 
     def canbus(self) -> SimulatedCanChannel:
         return SimulatedCanChannel(self.ecu)
+
+    def frame_channel(self) -> SimulatedFrameChannel:
+        return SimulatedFrameChannel(self.ecu)
+
+    def ground_pin(self, pin: int) -> bool:
+        self.grounded.add(int(pin))
+        return True
+
+    def release_pin(self, pin: int) -> None:
+        self.grounded.discard(int(pin))
 
     def open(self) -> bool:
         return True

@@ -56,7 +56,7 @@ def test_actuation_is_stopped(window):
     ecu = window.engine._device.ecu
     page = window.pages['Actuation tests']
     injector = next(x for x in page.definition.module.actuation_tests if x.name == 'Injector-Cylinder 1')
-    stop = injector.stop_request.request.pdu
+    stop = injector.stop_requests[0].request.pdu
 
     window.engine.start_test(injector, 0.5, pytest.fail)
     wait(lambda: 'Time limit' in page.state.text())
@@ -77,5 +77,5 @@ def test_scan_and_report(window):
     assert len([x for x in page.results if x['system'].group == 'ENGINE']) == 1
     assert results['ENGINE'][3] == '3'
     assert 'pin 8' in results['ESP'][2]
-    assert 'not implemented' in results['BCM'][2]
+    assert results['BCM'][2] == 'OK'
     assert 'P0' in page.build_report()

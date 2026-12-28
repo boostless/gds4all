@@ -8,14 +8,16 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 
-from gkbus.device import find_device
+from gkbus.device import ObdPin, find_device
+from gkbus.device.j2534 import J2534Device, J2534Error
 from gkbus.exceptions import ChannelException, GkbusException, TimeoutException
 from gkbus.protocol.kwp2000.kwp2000_negative_status import Kwp2000NegativeStatus
 from gkbus.transport import Kwp2000OverCanTransport, Kwp2000OverKLineTransport
 
 from data_types import ActuationTestNode, CurrentDataNode, Dtc, Module, Reading, RequestNode
 from dtc import decode_dtc_code, match_dtc
-from frames import Request
+from frames import Framing, Request
+from legacy_kline import BcmTransport, Iso9141Transport, KLineOnlyChannel
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +28,7 @@ BUSY_REPEAT_REQUEST = 0x21
 #: services without side effects, safe to send again when the answer got lost
 READ_SERVICES = frozenset({0x01, 0x03, 0x12, 0x13, 0x17, 0x18, 0x1A, 0x21, 0x22, 0x3E})
 CONNECT_ATTEMPTS = 3
+BCM_READ_BATTERY = b'\x50\xFF\x2B'
 
 
 class DiagnosticError(RuntimeError):
@@ -85,6 +88,7 @@ class EcuConnection:
         self._owns_device = device is None
         self._on_traffic = on_traffic or (lambda direction, pdu: None)
         self._lock = threading.RLock()
+        self._pin_grounded = False
         self.last_activity = 0.0
 
     @property
@@ -106,10 +110,10 @@ class EcuConnection:
                 attach = getattr(self._device, 'attach_module', None)
                 if attach is not None:  # the simulator has to know what to pretend to be
                     attach(self.module)
-                if setup.is_can:
-                    self._connect_can()
-                else:
-                    self._connect_kline()
+                {
+                    Framing.CAN: self._connect_can, Framing.KWP: self._connect_kline,
+                    Framing.ISO9141: self._connect_iso9141, Framing.BCM: self._connect_bcm,
+                }[setup.framing]()
             except GkbusException as e:
                 self._release()
                 raise DiagnosticError('Adapter error: {}'.format(e)) from e
@@ -126,23 +130,66 @@ class EcuConnection:
 
     def _connect_kline(self) -> None:
         setup = self.module.communication_setup
-        self.transport = KLineTransport(
-            self._device.kline(baudrate=10400), tx_id=setup.tx_id, rx_id=setup.rx_id, timeout=1)
         wake_up = next((x for x in setup.start_requests if x.service == 0x81), None)
         if wake_up is None:
             wake_up = Request(b'\x81', setup.tx_id, setup.rx_id, self._default_length_byte)
         others = [x for x in setup.start_requests if x is not wake_up]
         for attempt in range(CONNECT_ATTEMPTS):
+            if attempt == 1 and isinstance(self._device, J2534Device):
+                # the adapter may pulse the L-line too, which can switch the K-line to another module
+                channel = KLineOnlyChannel(self._device)
+            else:
+                channel = self._device.kline(baudrate=10400)
+            self.transport = KLineTransport(channel, tx_id=setup.tx_id, rx_id=setup.rx_id, timeout=1)
             self.transport.length_byte = wake_up.length_byte
             self._on_traffic('TX', wake_up.pdu)
-            self.transport.init(wake_up.pdu)
             try:
+                self.transport.init(wake_up.pdu)
                 self._start_session(others)
                 return
-            except NoResponseError:
+            except (NoResponseError, J2534Error):
+                self.transport.close()
                 if attempt == CONNECT_ATTEMPTS - 1:
                     raise
                 time.sleep(0.5)  # the bus has to be idle for 300 ms before fast init
+
+    def _connect_iso9141(self) -> None:
+        setup = self.module.communication_setup
+        self.transport = Iso9141Transport(self._device)
+        self.transport.open()
+        for address in [x for x in setup.init_addresses for _ in range(2)]:
+            time.sleep(0.3)  # idle time before the address byte
+            try:
+                key_bytes = self.transport.init(address)
+            except TimeoutException:
+                continue
+            logger.info('5-baud init at 0x%02X, key bytes %s', address, key_bytes.hex(' '))
+            self._start_session(setup.start_requests)
+            return
+        raise NoResponseError('No response to the 5-baud init at address {}'.format(
+            ', '.join('0x{:02X}'.format(x) for x in setup.init_addresses)))
+
+    def _connect_bcm(self) -> None:
+        setup = self.module.communication_setup
+        for grounded in ((True, False) if setup.ground_pin_15 else (False,)):
+            if grounded:
+                self._pin_grounded = self._device.ground_pin(ObdPin.L_LINE)
+            elif self._pin_grounded:
+                self._release_pin()
+            self.transport = BcmTransport(self._device)
+            self.transport.open()
+            try:
+                self._start_session(setup.start_requests)
+                return
+            except NoResponseError:
+                self.transport.close()
+                if not grounded:
+                    raise
+
+    def _release_pin(self) -> None:
+        if self._pin_grounded:
+            self._pin_grounded = False
+            self._device.release_pin(ObdPin.L_LINE)
 
     def _start_session(self, requests: list[Request]) -> None:
         """Any answer, a refusal too, means that the module is there."""
@@ -158,6 +205,9 @@ class EcuConnection:
     @property
     def _keepalive_request(self) -> Request:
         setup = self.module.communication_setup
+        if setup.framing == Framing.BCM:  # it has no request for this, reading something does it
+            known = (x.request for x in self.module.current_data if x.request)
+            return next(known, Request(BCM_READ_BATTERY, setup.tx_id))
         return setup.keepalive or Request(b'\x3E', setup.tx_id, setup.rx_id, self._default_length_byte)
 
     @property
@@ -185,6 +235,10 @@ class EcuConnection:
         except GkbusException as e:
             logger.warning('Closing the channel failed: %s', e)
         finally:
+            try:
+                self._release_pin()
+            except GkbusException as e:
+                logger.warning('Releasing pin 15 failed: %s', e)
             if self._owns_device and self._device is not None:
                 device, self._device = self._device, None
                 device.close()
@@ -244,7 +298,7 @@ class EcuConnection:
                 if not response:
                     continue
                 self._on_traffic('RX', response)
-                if response[0] == (pdu[0] + 0x40) & 0xFF:
+                if self._is_answer(transport, pdu, response):
                     return response
                 if response[0] != 0x7F or len(response) < 3 or response[1] != pdu[0]:
                     continue  # a late answer to something else
@@ -256,6 +310,14 @@ class EcuConnection:
                     time.sleep(0.1)
                     break
                 raise NegativeResponseError(pdu[0], code)
+
+    @staticmethod
+    def _is_answer(transport, pdu: bytes, response: bytes) -> bool:
+        if isinstance(transport, BcmTransport):
+            return True  # it only speaks when asked, and its answers don't follow the +0x40 rule
+        if isinstance(transport, Iso9141Transport) and pdu[0] == 0x3F:
+            return True  # J1979 tester present, answered with 7F 3F or 3F
+        return response[0] == (pdu[0] + 0x40) & 0xFF
 
     @staticmethod
     def _flush(transport) -> None:
@@ -293,16 +355,33 @@ class EcuConnection:
             raise DiagnosticError('The definition does not say how to read DTCs')
         found = {}
         for node in self._own_requests(readout.requests):
-            for dtc in self._parse_dtcs(self.send(node), node):
-                found.setdefault(dtc.header, dtc)
+            for response in [self.send(node), *self._further_responses(node.request.service)]:
+                for dtc in self._parse_dtcs(response, node):
+                    found.setdefault(dtc.header, dtc)
         return list(found.values())
+
+    def _further_responses(self, service: int) -> list[bytes]:
+        """An ISO 9141-2 frame holds up to three codes, a module with more sends more frames"""
+        responses = []
+        with self._lock:
+            while isinstance(self.transport, Iso9141Transport):
+                try:
+                    response = self.transport.read_pdu(timeout=0.15)
+                except TimeoutException:
+                    break
+                except GkbusException as e:
+                    raise NoResponseError('Communication failed: {}'.format(e)) from e
+                self._on_traffic('RX', response)
+                if response[0] == service + 0x40:
+                    responses.append(response)
+        return responses
 
     def _parse_dtcs(self, response: bytes, node: RequestNode) -> Iterable[Dtc]:
         readout = self.module.dtc_readout
         record = readout.code_size + readout.status_size
         start = max(readout.start_position - 1 - node.header_size, 1)
         count = None
-        if node.request.service in (0x13, 0x18):
+        if node.request.service in (0x13, 0x18) and not isinstance(self.transport, Iso9141Transport):
             # these two always start with the number of DTCs
             start, count = max(start, 2), response[1] if len(response) > 1 else 0
         while start + record <= len(response) and (count is None or count > 0):
@@ -352,13 +431,13 @@ class EcuConnection:
         return readings
 
     def start_actuation(self, test: ActuationTestNode) -> None:
-        self.send(test.start_request)
+        for node in test.start_requests:
+            self.send(node)
 
     def stop_actuation(self, test: ActuationTestNode) -> None:
         """Hand the output back to the module"""
-        for node in (test.stop_request, test.end_request):
-            if node is not None and node.request is not None:
-                self.send(node)
+        for node in test.stop_requests:
+            self.send(node)
 
     def check_actuation_conditions(self, test: ActuationTestNode) -> str | None:
         """Compare what the module reports with the test's start condition.

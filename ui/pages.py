@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 
 from connection import READ_SERVICES
 from data_types import Reading
+from frames import Framing
 from dtc import decode_kwp_dtc_status, describe_dtc
 from special_functions import EXIT_STEP, run_step
 from ui import theme
@@ -69,13 +70,20 @@ class OverviewPage(Page):
         self.values['Protocol'].setText(setup.protocol_name)
         ids = [x for x in (setup.tx_id, setup.rx_id) if x is not None]
         self.values['Addresses'].setText(
-            '–' if len(ids) < 2 else ('CAN 0x{:03X} → 0x{:03X}' if setup.is_can else 'Module 0x{:02X}, tester 0x{:02X}').format(*ids))
+            '–' if len(ids) < 2 or setup.framing == Framing.BCM
+            else 'CAN 0x{:03X} → 0x{:03X}'.format(*ids) if setup.is_can
+            else 'Module {}'.format(', '.join('0x{:02X}'.format(x) for x in setup.init_addresses)) if setup.framing == Framing.ISO9141
+            else 'Module 0x{:02X}, tester 0x{:02X}'.format(*ids))
         self.values['OBD connection'].setText(
             'CAN, pins 6 and 14, 500 kbit/s' if setup.is_can
-            else 'K-line, pin {}, 10400 baud'.format(setup.kline_pin or 'unknown') if setup.is_kline else '–')
+            else 'K-line, pin {}, 10400 baud{}'.format(
+                setup.kline_pin or 'unknown', ', pin 15 grounded' if setup.ground_pin_15 else '') if setup.is_kline else '–')
         self.values['Definition contains'].setText('{} live values, {} trouble codes, {} actuation tests, {} special functions'.format(
             len(module.current_data), len(module.dtcs), len(module.actuation_tests), len(definition.functions)))
-        warning = setup.unsupported_reason or pin_warning(setup)
+        notes = [setup.unsupported_reason or pin_warning(setup)]
+        if setup.framing == Framing.BCM:
+            notes.append('This module is only read. GDS runs its tests by writing to its memory, which this tool does not do.')
+        warning = '\n'.join(x for x in notes if x)
         self.warning.setText(warning)
         self.warning.setVisible(bool(warning))
 
@@ -349,10 +357,10 @@ class ActuationPage(Page):
         super().show_definition(definition)
         tests = definition.module.actuation_tests if definition else []
         # without a way to switch it off again it isn't offered
-        tests = [x for x in tests if x.start_request and x.start_request.request and x.stop_request and x.stop_request.request]
+        tests = [x for x in tests if x.runnable]
         fill_table(self.table, [
             [x.name, x.start_condition or '–', x.time if x.time not in ('', '0') else 'Until stopped',
-             x.start_request.request.pdu.hex(' ').upper()] for x in tests], tests)
+             ', '.join(n.request.pdu.hex(' ').upper() for n in x.start_requests)] for x in tests], tests)
 
     def start(self) -> None:
         test = row_data(self.table)

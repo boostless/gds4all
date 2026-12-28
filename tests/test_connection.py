@@ -6,7 +6,7 @@ from definitions import load_definition
 from simulator import SimulatedDevice
 from special_functions import EXIT_STEP, run_step
 
-MODULES = ['EHSC', 'ES1G', 'ABSK', 'BAGI']  # K-line, CAN and K-line with a separate length byte
+MODULES = ['EHSC', 'ES1G', 'ABSK', 'BAGI', 'ABS9', 'BAG5']  # K-line, CAN, K-line with a separate length byte, ISO 9141-2
 
 
 @pytest.mark.parametrize('code', MODULES)
@@ -24,7 +24,7 @@ def test_dtc_status_is_kept(connect):
     assert [x.status for x in connection.read_dtcs()] == [0xE0, 0x20, 0x40]
 
 
-@pytest.mark.parametrize('code', MODULES)
+@pytest.mark.parametrize('code', [*MODULES, 'BCF1', 'BCM0'])
 def test_current_data(connect, code):
     connection, _ = connect(code)
     nodes = connection.module.current_data

@@ -58,6 +58,6 @@ def load_definition(code: str) -> Definition | None:
             module = Module.from_xml(element)
             if module.communication_setup is not None:
                 definition = Definition(
-                    code, module, load_special_functions(element, module.communication_setup.is_can))
+                    code, module, load_special_functions(element, module.communication_setup.framing))
         _cache[code] = definition
     return _cache[code]

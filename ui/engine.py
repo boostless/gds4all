@@ -10,7 +10,7 @@ from gkbus.device import find_device
 from gkbus.exceptions import GkbusException
 from PySide6.QtCore import QObject, Signal
 
-from connection import DiagnosticError, EcuConnection, NoResponseError
+from connection import DiagnosticError, EcuConnection
 from data_types import ActuationTestNode, CurrentDataNode, Module
 from simulator import SimulatedDevice
 
@@ -226,11 +226,8 @@ class Engine(QObject):
         self._test_repeat = time.monotonic() + 1
         try:
             connection.start_actuation(test)
-        except NoResponseError:
-            self._stop_test('No response')
-            raise
         except DiagnosticError:
-            self._test = None
+            self._stop_test('Not started')
             raise
         self.actuation.emit(test, '')
 
