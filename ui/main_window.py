@@ -1,3 +1,5 @@
+import os
+
 from gkbus.device import discover
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (
@@ -9,12 +11,13 @@ from connection import OPENPORT
 from definitions import load_definition, load_vehicle_list
 from frames import Framing
 from ui import theme
-from ui.engine import SIMULATOR, Engine
+from recorder import read_recording
+from ui.engine import REPLAY, SIMULATOR, Engine
 from ui.pages import (
-    ActuationPage, DtcPage, FunctionsPage, LivePage, OverviewPage, ScanPage, TrafficPage, pin_warning,
+    ActuationPage, CarTestPage, DtcPage, FunctionsPage, GuidedPage, LivePage, OverviewPage, ScanPage, TrafficPage, pin_warning,
 )
 from ui.widgets import button, label, row
-from vehicle_id import Identification, VehicleMatch, clean_vin, decode_vin
+from vehicle_id import Identification, VehicleMatch, clean_vin, decode_vin, list_vehicles
 from version import __version__
 
 DEFAULT_VEHICLE = ('Hyundai', 'HD COUPE(GK)', '2007', 'G 2.0 DOHC')
@@ -30,6 +33,7 @@ class MainWindow(QMainWindow):
         self.engine = Engine()
         self.online = False         # a module is connected
         self.connecting = False
+        self.recording = ''         # path of the opened one
         self.vehicles = []
         self.systems = []
 
@@ -39,12 +43,15 @@ class MainWindow(QMainWindow):
             'Overview': OverviewPage(self.engine),
             'Trouble codes': DtcPage(self.engine),
             'Live data': LivePage(self.engine),
+            'Guided tests': GuidedPage(self.engine),
             'Actuation tests': ActuationPage(self.engine),
             'Special functions': FunctionsPage(self.engine),
             'Vehicle scan': ScanPage(self.engine),
+            'Car test': CarTestPage(self.engine),
             'Traffic': TrafficPage(self.engine),
         }
-        self.pages['Vehicle scan'].get_job = self._scan_job
+        self.pages['Vehicle scan'].get_job = self.pages['Car test'].get_job = self._scan_job
+        self.pages['Car test'].open_recording = self.open_recording
         self.tabs = QTabWidget(documentMode=True)
         self.tabs.tabBar().setDrawBase(False)
         for name, page in self.pages.items():
@@ -289,10 +296,26 @@ class MainWindow(QMainWindow):
         if not openport:
             self.adapter.insertItem(0, 'OpenPort 2.0 (not detected)', OPENPORT)
         self.adapter.addItem('Simulator (no car needed)', SIMULATOR)
+        if self.recording:
+            self.adapter.addItem('Recording {}'.format(os.path.basename(self.recording)), REPLAY + self.recording)
         index = self.adapter.findData(current)
         self.adapter.setCurrentIndex(index if index >= 0 else 0)
         self.adapter.blockSignals(False)
         self._update_state()
+
+    def open_recording(self, path: str) -> None:
+        try:
+            header, _, _ = read_recording(path)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, 'Open a recording', str(e))
+            return
+        self.recording = path
+        self.refresh_adapters()
+        self.adapter.setCurrentIndex(self.adapter.findData(REPLAY + path))
+        for match in list_vehicles():
+            if str(match) == header.get('vehicle'):
+                self._select_vehicle(match)
+                break
 
     def toggle_connection(self) -> None:
         if self.online:
@@ -302,7 +325,7 @@ class MainWindow(QMainWindow):
         if not candidates or self.connecting:
             return
         port = self.adapter.currentData()
-        if port != SIMULATOR:
+        if port != SIMULATOR and not port.startswith(REPLAY):
             warnings = {pin_warning(x.module.communication_setup) for x in candidates} - {''}
             if warnings and QMessageBox.question(
                     self, 'Wiring', '\n\n'.join(warnings) + '\n\nConnect anyway?') != QMessageBox.StandardButton.Yes:
@@ -340,21 +363,25 @@ class MainWindow(QMainWindow):
     def _update_state(self) -> None:
         if not hasattr(self, 'pages'):
             return
-        simulated = self.adapter.currentData() == SIMULATOR
+        port = self.adapter.currentData() or ''
+        replayed = port.startswith(REPLAY)
+        self.simulation.setText('RECORDED DATA' if replayed else 'SIMULATED DATA')
         candidates = self._candidates()
         usable = any(not x.module.communication_setup.unsupported_reason for x in candidates)
         self.connect_button.setText('Disconnect' if self.online else 'Connecting…' if self.connecting else 'Connect')
         self.connect_button.setEnabled(self.online or (usable and not self.connecting))
-        for widget in (self.sidebar, self.adapter, self.refresh_button, self.pages['Vehicle scan']):
+        for widget in (self.sidebar, self.adapter, self.refresh_button, self.pages['Vehicle scan'], self.pages['Car test']):
             widget.setEnabled(not self.online and not self.connecting)
-        self.simulation_action.setVisible(simulated)
+        self.simulation_action.setVisible(replayed or port == SIMULATOR)
         self.state.setText(self.connected_text if self.online else 'Connecting…' if self.connecting else 'Not connected')
         self.state.setStyleSheet('font-weight: 600; color: {}'.format(theme.GOOD if self.online else theme.INK_SECONDARY))
 
     def closeEvent(self, event) -> None:
         for i, box in enumerate((self.brand, self.model, self.year, self.engine_type)):
             self.settings.setValue('vehicle/{}'.format(i), box.currentText())
-        self.settings.setValue('adapter', self.adapter.currentData())
+        if not (self.adapter.currentData() or '').startswith(REPLAY):
+            self.settings.setValue('adapter', self.adapter.currentData())
         self.pages['Live data'].stop()
+        self.pages['Guided tests'].stop()
         self.engine.shutdown()
         event.accept()

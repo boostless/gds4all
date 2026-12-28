@@ -51,6 +51,17 @@ def fill_table(table: QTableWidget, rows: list[list], data: list | None = None) 
     table.setSortingEnabled(True)
 
 
+def fill_plain(table: QTableWidget, rows: list[list]) -> None:
+    """Like fill_table, but the rows stay in this order"""
+    table.setSortingEnabled(False)
+    table.setRowCount(len(rows))
+    for r, row in enumerate(rows):
+        for c, text in enumerate(row):
+            item = QTableWidgetItem(str(text))
+            item.setToolTip(str(text))
+            table.setItem(r, c, item)
+
+
 def row_data(table: QTableWidget):
     row = table.currentRow()
     return table.item(row, 0).data(Qt.ItemDataRole.UserRole) if row >= 0 and table.item(row, 0) else None

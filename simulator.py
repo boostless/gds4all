@@ -46,12 +46,22 @@ class SimulatedModule:
     def framing(self) -> Framing:
         return self.module.communication_setup.framing
 
+    def wakes(self, address: int) -> bool:
+        """Whether it answers a 5-baud init at this address"""
+        return address == self.module.communication_setup.init_addresses[-1]
+
+    def answers(self, pdu: bytes) -> list[bytes]:
+        """Everything sent back for a request"""
+        return [self.answer(pdu)]
+
     def answer(self, pdu: bytes) -> bytes:
         self.requests.append(pdu)
         service = pdu[0]
         if self.framing == Framing.BCM:
             return self._bcm(pdu)
         positive = bytes([(service + 0x40) & 0xFF])
+        if pdu == b'\x1A\x8D':
+            return b'\x5A\x8DSIM-005104   '  # a software version the ignition test knows
         readout = self.module.dtc_readout
         if readout and any(x.request.pdu == pdu for x in readout.requests):
             return self._dtcs(positive, service)
@@ -66,6 +76,9 @@ class SimulatedModule:
             size = max(x.offset + x.size for x in information)
             text = 'SIM{}{:02X}'.format(self.module.system_id or '', pdu[-1]).encode('ascii', 'replace')
             return (positive + pdu[1:2] + text).ljust(size, b' ')
+        if service == 0x23 and len(pdu) == 5:
+            wobble = 12 * math.sin(time.monotonic() + pdu[3])
+            return b'\x63' + round(330 + wobble).to_bytes(pdu[4], 'big')
         if service == 0x81:
             return b'\xC1\xEF\x8F'
         if pdu == b'\x1A\x90' and self.vin:
@@ -160,7 +173,10 @@ class SimulatedKLineChannel(KLineChannel):
         start = 4 if separate_length else 3
         if len(frame) != start + size + 1 or sum(frame[:-1]) & 0xFF != frame[-1] or frame[1] != setup.tx_id:
             return b''
-        pdu = self.ecu.answer(frame[start:-1])
+        return b''.join(self._frame(frame, separate_length, x) for x in self.ecu.answers(frame[start:-1]))
+
+    @staticmethod
+    def _frame(frame: bytes, separate_length: bool, pdu: bytes) -> bytes:
         time.sleep(0.02 + len(pdu) / 1040)
         if separate_length or len(pdu) > 0x3F:
             response = bytes([0x80, frame[2], frame[1], len(pdu)]) + pdu
@@ -188,7 +204,7 @@ class SimulatedFrameChannel:
         self._frames = []
 
     def five_baud_init(self, address: int) -> bytes:
-        if address != self.ecu.module.communication_setup.init_addresses[-1]:
+        if not self.ecu.wakes(address):
             raise TimeoutException('simulated timeout')
         self._awake = True
         return b'\x08\x08'
@@ -198,14 +214,14 @@ class SimulatedFrameChannel:
         if checksum(frame[:-1]) != frame[-1]:
             return len(frame)
         if self.ecu.framing == Framing.BCM:
-            answer = self.ecu.answer(frame[2:-1])
-            self._add(bytes([len(answer) + 1, BCM_MODULE]) + answer)
+            for answer in self.ecu.answers(frame[2:-1]):
+                self._add(bytes([len(answer) + 1, BCM_MODULE]) + answer)
         elif self._awake and frame[:3] == ISO9141_HEADER:
-            answer = self.ecu.answer(frame[3:-1])
-            size = 7 if answer[0] == 0x43 else len(answer)  # three codes per frame
             header = ISO9141_RESPONSE + bytes([self.ecu.module.communication_setup.init_addresses[-1]])
-            for start in range(1, max(len(answer), 2), size - 1 or 1):
-                self._add(header + answer[:1] + answer[start:start + size - 1].ljust(size - 1, b'\0'))
+            for answer in self.ecu.answers(frame[3:-1]):
+                size = 7 if answer[0] == 0x43 else len(answer)  # three codes per frame
+                for start in range(1, max(len(answer), 2), size - 1 or 1):
+                    self._add(header + answer[:1] + answer[start:start + size - 1].ljust(size - 1, b'\0'))
         return len(frame)
 
     def _add(self, frame: bytes) -> None:
@@ -233,7 +249,7 @@ class _Link(IsoTpLink):
 
     def send(self, data: bytes, timeout: float) -> None:
         if self.tx_id == self.ecu.module.communication_setup.tx_id:
-            self._answers.append(self.ecu.answer(bytes(data)))
+            self._answers.extend(self.ecu.answers(bytes(data)))
 
     def recv(self, timeout: float) -> bytes:
         time.sleep(0.01)

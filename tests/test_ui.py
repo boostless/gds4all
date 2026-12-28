@@ -97,3 +97,35 @@ def test_detect_car(window, monkeypatch):
     window.tree.setCurrentItem(window.tree.findItems('BCF1', flags)[0])
     window._offer('KMHHN61DP7U000000', Framing.KWP)  # the same vehicle again, now over K-line
     assert window.tree.currentItem().text(0) == 'EHSC'
+
+
+def test_guided_test(window):
+    connect(window, 'EHSC')
+    live, page = window.pages['Live data'], window.pages['Guided tests']
+    live.toggle()
+    wait(lambda: live.table.item(0, live.VALUE).text() != '–')
+    page.toggle()
+    wait(lambda: page.run is not None and len(page.run.history.get(0, [])) > 5)
+    assert not live.running  # one page polls at a time
+    page.toggle()
+    assert 'Cylinder 4:' in page.text.toPlainText() and page.save_button.isEnabled()
+    live.toggle()
+    wait(lambda: window.engine._live == live.nodes)
+
+
+def test_car_test_and_replay(window, tmp_path, monkeypatch):
+    path = str(tmp_path / 'car.jsonl')
+    page = window.pages['Car test']
+    page.seconds.setMinimum(0.1)
+    page.seconds.setValue(0.1)
+    monkeypatch.setattr(page, 'save_path', lambda *x: path)
+    page.start()
+    wait(lambda: page.start_button.isEnabled(), 40)
+    assert 'Finished' in page.state.text()
+    window.brand.setCurrentText('Kia')
+    window.open_recording(path)
+    assert window._vehicle_name() == 'Hyundai HD COUPE(GK) 2007 G 2.0 DOHC' and window.simulation.text() == 'RECORDED DATA'
+    connect(window, 'EHSC')
+    codes = window.pages['Trouble codes']
+    codes.read()
+    wait(lambda: codes.table.rowCount() == 3)

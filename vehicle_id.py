@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 
 from connection import DiagnosticError, EcuConnection
 from data_types import CommunicationSetup, Module, Protocol
+from definitions import load_vehicle_list
 from frames import Framing
 from selection import load_vehicles
 
@@ -75,6 +76,13 @@ def decode_vin(vin: str) -> tuple[list[VehicleMatch], bool]:
                         match = VehicleMatch(brand, zone.get('modeldesc'), year.get('modelyr'), engine.get('enginedesc'))
                         (exact if agrees else loose).append(match)
     return (exact, True) if exact else (loose, False)
+
+
+def list_vehicles() -> list[VehicleMatch]:
+    return [
+        VehicleMatch(brand, vehicle.name, year, engine)
+        for brand, use_kia in (('Hyundai', False), ('Kia', True))
+        for vehicle in load_vehicle_list(use_kia) for year, engines in vehicle.years.items() for engine in engines]
 
 
 def _engine_module(framing: Framing) -> Module:

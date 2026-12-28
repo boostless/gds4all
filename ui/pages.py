@@ -6,7 +6,7 @@ from datetime import datetime
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QCheckBox, QDoubleSpinBox, QFormLayout, QLineEdit, QPlainTextEdit, QSplitter, QTableWidgetItem,
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QLineEdit, QPlainTextEdit, QSplitter, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
@@ -14,10 +14,11 @@ from connection import READ_SERVICES
 from data_types import Reading
 from frames import Framing
 from dtc import decode_kwp_dtc_status, describe_dtc
+from guided_tests import GuidedTest, TestRun, guided_tests
 from special_functions import EXIT_STEP, run_step
 from ui import theme
 from ui.plot import PlotStack
-from ui.widgets import Page, SortItem, button, fill_table, filter_box, label, make_table, row, row_data
+from ui.widgets import Page, SortItem, button, fill_plain, fill_table, filter_box, label, make_table, row, row_data
 
 MAX_PLOTS = 4
 
@@ -30,6 +31,26 @@ def pin_warning(setup) -> str:
         return 'The OBD pin of this module\'s K-line is not known. The adapter uses pin 7.'
     return ('This module\'s K-line is on OBD pin {0}, not 7. The OpenPort 2.0 can only do K-line on pins 7 '
             'and 15, so it needs an adapter lead from pin {0} of the car to pin 7 of the cable.').format(setup.kline_pin)
+
+
+def split_systems(systems: list, other_pins: bool) -> tuple[list, list]:
+    """:return: [(System, [Definition])] that can be reached, [(System, why not)] for the others"""
+    jobs, skipped = [], []
+    for system, definitions in systems:
+        usable, reasons = [], []
+        for definition in definitions:
+            setup = definition.module.communication_setup
+            if setup.unsupported_reason:
+                reasons.append(setup.unsupported_reason)
+            elif setup.is_kline and setup.kline_pin not in (7, None) and not other_pins:
+                reasons.append('Skipped, K-line on OBD pin {}'.format(setup.kline_pin))
+            else:
+                usable.append(definition)
+        if usable:
+            jobs.append((system, usable))
+        else:
+            skipped.append((system, reasons[0] if reasons else 'No definition available'))
+    return jobs, skipped
 
 
 def status_text(dtc) -> str:
@@ -249,7 +270,7 @@ class LivePage(Page):
 
     def _apply(self) -> None:
         if self.running:
-            self.engine.set_live(self._wanted())
+            self.engine.set_live(self, self._wanted())
 
     def toggle(self) -> None:
         if self.running:
@@ -262,7 +283,7 @@ class LivePage(Page):
 
     def stop(self) -> None:
         self.running = False
-        self.engine.set_live([])
+        self.engine.set_live(self, [])
         self.start_button.setText('Start')
         self.rate.setText('Stopped')
         self._stop_recording()
@@ -326,6 +347,154 @@ class LivePage(Page):
         self.record_button.setText('Record to CSV…')
         if file:
             file.close()
+
+
+class GuidedPage(Page):
+    """Guided tests: conditions, live values and an evaluation at the end"""
+
+    def __init__(self, engine) -> None:
+        super().__init__(engine)
+        self.tests: list[GuidedTest] = []
+        self.run: TestRun | None = None
+        self.choice = QComboBox()
+        self.choice.setMinimumWidth(300)
+        self.choice.currentIndexChanged.connect(self.select)
+        self.start_button = button('Start test', self.toggle, 'primary')
+        self.controls = [self.start_button]
+        self.state = label('', 'secondary')
+        self.text = QPlainTextEdit(readOnly=True)
+        self.conditions = make_table(['Condition', 'State'], 0)
+        self.values = make_table(['Measured', 'Current', 'Average'], 0)
+        for table in (self.conditions, self.values):
+            table.setSortingEnabled(False)
+            table.horizontalHeader().setSortIndicatorShown(False)
+            table.setMaximumHeight(170)
+        self.conditions.setColumnWidth(1, 90)
+        self.plots = PlotStack()
+        self.save_button = button('Save result…', self.save)
+        self.save_button.setEnabled(False)
+        left = QWidget()
+        layout = QVBoxLayout(left)
+        layout.setContentsMargins(0, 0, 0, 0)
+        for widget in (self.conditions, self.values, self.text):
+            layout.addWidget(widget)
+        splitter = QSplitter()
+        splitter.addWidget(left)
+        splitter.addWidget(self.plots)
+        splitter.setSizes([520, 520])
+        splitter.setChildrenCollapsible(False)
+        self.body.addLayout(row(self.choice, self.start_button, None, self.save_button))
+        self.body.addWidget(label('These tests only measure, they switch nothing. The evaluation uses rules of thumb, not '
+                                  'manufacturer limits.', 'secondary'))
+        self.body.addWidget(self.state)
+        self.body.addWidget(splitter, 1)
+        engine.readings.connect(self.update_readings)
+
+    def show_definition(self, definition) -> None:
+        super().show_definition(definition)
+        self.stop()
+        self.tests = guided_tests(definition) if definition else []
+        self.choice.blockSignals(True)
+        self.choice.clear()
+        self.choice.addItems([x.name for x in self.tests])
+        self.choice.blockSignals(False)
+        self.select()
+
+    def set_online(self, online: bool) -> None:
+        super().set_online(online)
+        if not online:
+            self.stop()
+        self.start_button.setEnabled(online and bool(self.tests))
+
+    def _test(self) -> GuidedTest | None:
+        index = self.choice.currentIndex()
+        return self.tests[index] if 0 <= index < len(self.tests) else None
+
+    def select(self) -> None:
+        self.stop()
+        test = self._test()
+        self.start_button.setEnabled(self.online and test is not None)
+        self.save_button.setEnabled(False)
+        self.conditions.setRowCount(0)
+        self.values.setRowCount(0)
+        self.plots.set_nodes([])
+        self.text.setPlainText(test.text if test else 'There are no guided tests for this module. Select an engine.')
+        self.state.setText('')
+
+    def toggle(self) -> None:
+        if self.run is not None:
+            self.finish()
+            return
+        test = self._test()
+        if test is not None:
+            self.start_button.setEnabled(False)
+            self.engine.with_connection('Preparing the test', test.prepare, lambda x: self._begin(test, x), self._not_started)
+
+    def _not_started(self, message: str) -> None:
+        self.start_button.setEnabled(self.online)
+        self.failed(message)
+
+    def _begin(self, test: GuidedTest, prepared) -> None:
+        self.start_button.setEnabled(self.online)
+        if test is not self._test() or not self.online:
+            return
+        self.run = TestRun(test, prepared)
+        self.save_button.setEnabled(False)
+        self.text.setPlainText(test.text)
+        fill_plain(self.conditions, [[x.text, '–'] for x in prepared.conditions])
+        fill_plain(self.values, [[x.name + (' ({})'.format(x.unit) if x.unit else ''), '–', '–'] for x in prepared.nodes])
+        self.plots.set_nodes(prepared.nodes[:MAX_PLOTS])
+        self.plots.clear()
+        self.start_button.setText('Stop and evaluate')
+        self.choice.setEnabled(False)
+        self.engine.set_live(self, self.run.nodes)
+
+    def update_readings(self, when: float, readings: dict) -> None:
+        run = self.run
+        if run is None or not all(id(x) in readings for x in run.nodes):
+            return
+        run.add(when, readings)
+        self.plots.add(when, readings)
+        for r, met in enumerate(run.met):
+            item = self.conditions.item(r, 1)
+            item.setText('No reading' if met is None else 'Met' if met else 'Not met')
+            item.setForeground(QColor(theme.GOOD if met else theme.CRITICAL))
+        for r, node in enumerate(run.prepared.nodes):
+            reading = readings[id(node)]
+            self.values.item(r, 1).setText(reading.text if reading else 'n/a')
+            points = run.history.get(r)
+            if points:
+                self.values.item(r, 2).setText('{:.{}f}'.format(sum(x for _, x in points) / len(points), node.decimal_points))
+        self.state.setText('Measuring, {:.0f} of {} s'.format(min(run.measured, run.test.seconds), run.test.seconds) if all(run.met)
+                           else 'Waiting for the conditions')
+        if run.done:
+            self.finish()
+
+    def finish(self) -> None:
+        run = self.run
+        self.stop()
+        if run is not None:
+            self.text.setPlainText('Result\n\n{}\n\n\nAbout this test\n\n{}'.format('\n'.join(run.findings()), run.test.text))
+            self.state.setText('Finished, measured {:.0f} s'.format(run.measured))
+            self.save_button.setEnabled(True)
+
+    def stop(self) -> None:
+        if self.run is not None:
+            self.run = None
+            self.engine.set_live(self, [])
+            self.state.setText('Stopped')
+        self.start_button.setText('Start test')
+        self.choice.setEnabled(True)
+
+    def save(self) -> None:
+        path = self.save_path('test_{:%Y%m%d_%H%M%S}.txt'.format(datetime.now()), 'Text (*.txt)')
+        if path:
+            try:
+                with open(path, 'w', encoding='utf-8') as f:
+                    f.write('{}\n{} {:%Y-%m-%d %H:%M}\n\n{}\n'.format(
+                        self.choice.currentText(), self.definition.code, datetime.now(), self.text.toPlainText()))
+            except OSError as e:
+                self.failed('Saving failed: {}'.format(e))
 
 
 class ActuationPage(Page):
@@ -490,22 +659,9 @@ class ScanPage(Page):
             return
         self.results = []
         self.table.setRowCount(0)
-        jobs = []
-        for system, definitions in systems:
-            usable, reasons = [], []
-            for definition in definitions:
-                setup = definition.module.communication_setup
-                if setup.unsupported_reason:
-                    reasons.append(setup.unsupported_reason)
-                elif setup.is_kline and setup.kline_pin not in (7, None) and not self.other_pins.isChecked():
-                    reasons.append('Skipped, K-line on OBD pin {}'.format(setup.kline_pin))
-                else:
-                    usable.append(definition)
-            if usable:
-                jobs.append((system, usable))
-            else:
-                self.add({'system': system, 'definition': None, 'dtcs': None, 'information': [],
-                          'problem': reasons[0] if reasons else 'No definition available'})
+        jobs, skipped = split_systems(systems, self.other_pins.isChecked())
+        for system, reason in skipped:
+            self.add({'system': system, 'definition': None, 'dtcs': None, 'information': [], 'problem': reason})
         self._running(True)
         self.engine.scan(jobs, port, self.add, lambda complete: self._running(False), self._scan_failed)
 
@@ -561,6 +717,77 @@ class ScanPage(Page):
             elif result['dtcs'] is not None:
                 parts.append('<p>No trouble codes</p>')
         return ''.join(parts) + '</html>'
+
+
+class CarTestPage(Page):
+    def __init__(self, engine) -> None:
+        super().__init__(engine)
+        self.get_job = None         # set by the main window, as for ScanPage
+        self.open_recording = None  # set by the main window: (path) -> None
+        self.path = ''
+        self.steps: list[list[str]] = []
+        self.table = make_table(['Step', 'Result'], 1)
+        self.table.setColumnWidth(0, 300)
+        self.table.setWordWrap(True)
+        self.seconds = QDoubleSpinBox()
+        self.seconds.setRange(5, 300)
+        self.seconds.setValue(20)
+        self.seconds.setDecimals(0)
+        self.seconds.setSuffix(' s')
+        self.other_pins = QCheckBox('Include modules on other K-line pins (needs an adapter lead)')
+        self.start_button = button('Start car test…', self.start, 'primary')
+        self.cancel_button = button('Cancel', engine.cancel.set)
+        self.cancel_button.setEnabled(False)
+        self.open_button = button('Open a recording…', self.open)
+        self.state = label('', 'secondary')
+        self.body.addLayout(row(self.start_button, self.cancel_button, label('Engine live data for'), self.seconds, self.other_pins,
+                                None, self.open_button))
+        self.body.addWidget(label(
+            'Reads everything that can be read from the selected vehicle and records it to a file, failures included. Nothing is '
+            'changed. Ignition on, the engine may run. The serial number in the VIN is blanked out, so the file can be passed on '
+            'to find out why something does not work. Opening a recording plays it back as if the car were connected.', 'secondary'))
+        self.body.addWidget(self.table, 1)
+        self.body.addWidget(self.state)
+
+    def start(self) -> None:
+        vehicle, port, systems = self.get_job()
+        path = self.save_path('car_test_{:%Y%m%d_%H%M}.jsonl'.format(datetime.now()), 'Recording (*.jsonl)')
+        if not path:
+            return
+        self.path, self.steps = path, []
+        self.table.setRowCount(0)
+        jobs, skipped = split_systems(systems, self.other_pins.isChecked())
+        self._running(True)
+        self.engine.car_test(jobs, port, path, vehicle, self.seconds.value(), self.add, self._done, self._car_test_failed)
+        for system, reason in skipped:
+            self.add(('{} / {}'.format(system.group, system.name), reason))
+
+    def add(self, step: tuple[str, str]) -> None:
+        self.steps.append(list(step))
+        fill_plain(self.table, self.steps)
+        self.table.resizeRowsToContents()
+        self.table.scrollToBottom()
+
+    def _running(self, running: bool) -> None:
+        self.start_button.setEnabled(not running)
+        self.open_button.setEnabled(not running)
+        self.cancel_button.setEnabled(running)
+        if running:
+            self.state.setText('Recording to {}'.format(self.path))
+
+    def _done(self, complete: bool) -> None:
+        self._running(False)
+        self.state.setText('{}. Saved to {}'.format('Finished' if complete else 'Cancelled', self.path))
+
+    def _car_test_failed(self, message: str) -> None:
+        self._running(False)
+        self.state.setText('Failed. What there is was saved to {}'.format(self.path))
+        self.failed(message)
+
+    def open(self) -> None:
+        path = QFileDialog.getOpenFileName(self, 'Open a recording', '', 'Recording (*.jsonl)')[0]
+        if path:
+            self.open_recording(path)
 
 
 class TrafficPage(Page):

@@ -10,14 +10,17 @@ from gkbus.device import find_device
 from gkbus.exceptions import GkbusException
 from PySide6.QtCore import QObject, Signal
 
+from car_test import run_car_test
 from connection import DiagnosticError, EcuConnection
 from data_types import ActuationTestNode, CurrentDataNode, Module
+from recorder import Recorder, ReplayDevice
 from simulator import SimulatedDevice
 from vehicle_id import identify
 
 logger = logging.getLogger(__name__)
 
 SIMULATOR = 'simulator'
+REPLAY = 'replay:'       # followed by the path of a recording
 KEEPALIVE_AFTER = 1.5   # seconds without traffic, modules drop the session after about 5
 VOLTAGE_INTERVAL = 5.0
 LOST_AFTER = 3          # failed exchanges in a row
@@ -41,6 +44,8 @@ class Engine(QObject):
         self._device = None
         self._port = ''
         self._live: list[CurrentDataNode] = []
+        self._live_owner = None
+        self._recorder: Recorder | None = None
         self._test: ActuationTestNode | None = None
         self._test_deadline = self._test_repeat = 0.0
         self._failures = 0
@@ -73,7 +78,16 @@ class Engine(QObject):
             return work(self._connection)
         self.submit(label, job, done, failed)
 
-    def set_live(self, nodes: list[CurrentDataNode]) -> None:
+    def set_live(self, owner, nodes: list[CurrentDataNode]) -> None:
+        """Poll these until told otherwise. One page at a time can: `stop()` is called on the previous one.
+        An empty list is ignored if another page has taken over since."""
+        previous = self._live_owner
+        if nodes and previous not in (None, owner):
+            self._live_owner = owner
+            previous.stop()
+        elif not nodes and previous is not owner:
+            return
+        self._live_owner = owner if nodes else None
         self._live = list(nodes)
 
     def start_test(self, test: ActuationTestNode, seconds: float, failed: Callable[[str], None]) -> None:
@@ -88,6 +102,10 @@ class Engine(QObject):
 
     def identify(self, port: str, done, failed) -> None:
         self.submit('Looking for the car', lambda: self._identify(port), done, failed)
+
+    def car_test(self, systems: list, port: str, path: str, vehicle: str, seconds: float, progress, done, failed) -> None:
+        self.cancel.clear()
+        self.submit('Testing the car', lambda: self._car_test(systems, port, path, vehicle, seconds, progress), done, failed)
 
     def shutdown(self) -> None:
         self.cancel.set()
@@ -168,7 +186,13 @@ class Engine(QObject):
         if self._device is not None and self._port == port:
             return
         self._close_device()
-        device = SimulatedDevice() if port == SIMULATOR else find_device(port)
+        if port.startswith(REPLAY):
+            try:
+                device = ReplayDevice(port[len(REPLAY):])
+            except (OSError, ValueError) as e:
+                raise DiagnosticError('Opening the recording failed: {}'.format(e)) from e
+        else:
+            device = SimulatedDevice() if port == SIMULATOR else find_device(port)
         device.open()
         self._device, self._port = device, port
 
@@ -180,10 +204,12 @@ class Engine(QObject):
             except GkbusException as e:
                 logger.warning('Closing the adapter failed: %s', e)
 
-    def _new_connection(self, module: Module) -> EcuConnection:
+    def _new_connection(self, module: Module, read_only: bool = False) -> EcuConnection:
         def on_traffic(direction: str, pdu: bytes) -> None:
             self.traffic.emit(time.time(), module.system_id or '', direction, pdu.hex(' ').upper())
-        return EcuConnection(module, device=self._device, on_traffic=on_traffic)
+            if self._recorder is not None:
+                self._recorder.traffic(module, direction, pdu)
+        return EcuConnection(module, device=self._device, on_traffic=on_traffic, read_only=read_only)
 
     def _connect(self, candidates: list, port: str):
         self._close('')
@@ -254,8 +280,33 @@ class Engine(QObject):
         self._close('')
         self._open_device(port)
         try:
-            return identify(self._new_connection)
+            return identify(self._read_only_connection)
         finally:
+            self._close_device()
+
+    def _read_only_connection(self, module: Module) -> EcuConnection:
+        return self._new_connection(module, read_only=True)
+
+    def _car_test(self, systems: list, port: str, path: str, vehicle: str, seconds: float, progress) -> bool:
+        self._close('')
+        try:
+            self._recorder = Recorder(path, vehicle)
+        except OSError as e:
+            raise DiagnosticError('Creating the file failed: {}'.format(e)) from e
+
+        def report(name: str, result: str) -> None:
+            self.busy.emit('Testing the car: {}'.format(name))
+            self._deliver.emit(progress, (name, result))
+        try:
+            try:
+                self._open_device(port)
+            except GkbusException as e:
+                self._recorder.step('Adapter', 'Failed: {}'.format(e))
+                raise
+            return run_car_test(self._device, self._read_only_connection, systems, self._recorder, seconds, report, self.cancel.is_set)
+        finally:
+            recorder, self._recorder = self._recorder, None
+            recorder.finish()
             self._close_device()
 
     def _scan(self, systems: list, port: str, progress: Callable[[Any], None]) -> bool:
@@ -277,7 +328,7 @@ class Engine(QObject):
         for definition in definitions:
             if self.cancel.is_set():
                 break
-            connection = self._new_connection(definition.module)
+            connection = self._read_only_connection(definition.module)
             try:
                 connection.connect()
             except DiagnosticError as e:

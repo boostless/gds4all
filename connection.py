@@ -17,7 +17,7 @@ from gkbus.transport import Kwp2000OverCanTransport, Kwp2000OverKLineTransport
 from data_types import ActuationTestNode, CurrentDataNode, Dtc, Module, Reading, RequestNode
 from dtc import decode_dtc_code, match_dtc
 from frames import Framing, Request
-from legacy_kline import BcmTransport, Iso9141Transport, KLineOnlyChannel
+from legacy_kline import BCM_READ_COMMANDS, BcmTransport, Iso9141Transport, KLineOnlyChannel
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +28,13 @@ BUSY_REPEAT_REQUEST = 0x21
 #: services without side effects, safe to send again when the answer got lost
 READ_SERVICES = frozenset({0x01, 0x03, 0x12, 0x13, 0x17, 0x18, 0x1A, 0x21, 0x22, 0x3E})
 CONNECT_ATTEMPTS = 3
+#: what a read-only connection lets through. The meaning of a service depends on the protocol
+READ_ONLY_SERVICES = {
+    Framing.CAN: READ_SERVICES | {0x09, 0x10, 0x20, 0x23},
+    Framing.KWP: READ_SERVICES | {0x09, 0x10, 0x20, 0x23, 0x82},
+    Framing.ISO9141: READ_SERVICES | {0x09, 0x3F, 0xA0, 0xA1, 0xA3, 0xB1, 0xB3},
+    Framing.BCM: BCM_READ_COMMANDS,
+}
 BCM_READ_BATTERY = b'\x50\xFF\x2B'
 
 
@@ -75,14 +82,17 @@ class EcuConnection:
         interface: str = OPENPORT,
         device=None,
         on_traffic: Callable[[str, bytes], None] | None = None,
+        read_only: bool = False,
     ):
         """
         :param interface: gkbus port, e.g. j2534:openport, can0 or COM3. Not used if a device is given
         :param device: gkbus device to use, it is left open on disconnect
         :param on_traffic: called with 'TX' or 'RX' and the PDU
+        :param read_only: refuse to send anything that could change something
         """
         self.module = module
         self.interface = interface
+        self.read_only = read_only
         self.transport = None
         self._device = device
         self._owns_device = device is None
@@ -263,6 +273,8 @@ class EcuConnection:
             transport = self.transport
             if transport is None:
                 raise DiagnosticError('Not connected')
+            if self.read_only and pdu[0] not in READ_ONLY_SERVICES[self.module.communication_setup.framing]:
+                raise DiagnosticError('Service 0x{:02X} is not a plain read and was not sent'.format(pdu[0]))
             if isinstance(transport, KLineTransport):
                 transport.length_byte = self._default_length_byte if length_byte is None else length_byte
             if retries is None:

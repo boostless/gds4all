@@ -37,9 +37,11 @@ Everything else [gkbus](https://github.com/Dante383/gkbus) supports shows up in 
 | Overview | Protocol, addresses and wiring of the module, identification |
 | Trouble codes | Read, clear, export. Also lists every code the module can report |
 | Live data | All values with min/max, plots of up to four, recording to CSV |
+| Guided tests | Ignition (burn time per cylinder), oxygen sensors and idle, with an evaluation. They only measure |
 | Actuation tests | Switch outputs, with a time limit |
 | Special functions | Procedures such as resetting adaptive values. All are shown, the simple ones can be run |
 | Vehicle scan | Identification and trouble codes of every module, with an HTML report |
+| Car test | Read everything there is and record it to a file, which can be played back later without the car |
 | Traffic | Everything sent and received, and raw requests |
 
 Actuation tests are refused while the vehicle moves, or when the engine runs and the test needs it off, as far as the module reports speed and rpm. This is no replacement for looking at the car.
@@ -50,6 +52,8 @@ Actuation tests are refused while the vehicle moves, or when the engine runs and
 - The Bosch BCM is only read. GDS runs its tests by writing to its memory. While connected, pin 15 is grounded, which switches the K-line of the Coupe GK to the BCM.
 - Connecting only opens sessions and reads. Definitions that switch outputs or start routines at that point are connected to without that.
 - The OpenPort 2.0 only does K-line on OBD pins 7 and 15. Modules on other pins, like ABS (8) and airbag (12) of the Coupe GK, need an adapter lead. One that joins pins 7, 8 and 12 of the car to pin 7 of the cable reaches them all, as they have different addresses. Leave pin 15 out of it: on the GK, grounding it [switches the K-line over to the BCM](https://opengk.org/index.php?title=L-line).
+- The ignition test only works with ECU software versions GDS lists. GDS' own oxygen sensor and idle tests also command the engine, but the values for that aren't in the definitions, so the ones here watch the idling engine instead.
+- Of the older Coupes, the GK (2002-2009) uses supported protocols nearly throughout. Most engine ECUs of the RC (1997-2001) and everything in the S-Coupe don't.
 - Immobilizer, key and coding procedures are never run.
 
 ### Command line

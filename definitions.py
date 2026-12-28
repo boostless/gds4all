@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 
 from data_types import Module
+from guided_tests import IgnitionData, load_ignition_data
 from selection import load_ecu, load_vehicles
 from special_functions import SpecialFunction, load_special_functions
 
@@ -44,6 +45,7 @@ class Definition:
     code: str
     module: Module
     functions: list[SpecialFunction]
+    ignition: IgnitionData | None = None
 
 
 _cache: dict[str, Definition | None] = {}
@@ -58,6 +60,7 @@ def load_definition(code: str) -> Definition | None:
             module = Module.from_xml(element)
             if module.communication_setup is not None:
                 definition = Definition(
-                    code, module, load_special_functions(element, module.communication_setup.framing))
+                    code, module, load_special_functions(element, module.communication_setup.framing),
+                    load_ignition_data(element, module))
         _cache[code] = definition
     return _cache[code]
