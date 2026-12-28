@@ -371,6 +371,7 @@ class Module(GdsDataClass):
 	system_id: str
 	communication_setup: CommunicationSetup | None = None
 	current_data: list[CurrentDataNode] = field(default_factory=list)
+	freeze_frame: list[CurrentDataNode] = field(default_factory=list) # GDS lists these among the current data
 	dtcs: list[Dtc] = field(default_factory=list)
 	dtc_readout: DtcReadout | None = None
 	clear_requests: list[RequestNode] = field(default_factory=list)
@@ -558,6 +559,7 @@ class Module(GdsDataClass):
 	def _from_xml (cls, ecu: Element) -> 'Module':
 		setup = cls._build_communication_setup(ecu)
 		framing = setup.framing if setup is not None else None
+		values = cls._build_current_data(ecu, framing)
 		clear = [RequestNode.from_xml(x, framing) for x in ecu.findall('erasememory/requestnode')]
 		return cls(
 			system_id=ecu.get('systemid'),
@@ -565,7 +567,8 @@ class Module(GdsDataClass):
 			dtc_readout=cls._build_dtc_readout(ecu, framing),
 			clear_requests=[x for x in clear if x.request is not None],
 			communication_setup=setup,
-			current_data=cls._build_current_data(ecu, framing),
+			current_data=[x for x in values if not _is_frozen(x)],
+			freeze_frame=[x for x in values if _is_frozen(x)],
 			actuation_tests=cls._build_actuation_tests(ecu, framing),
 			information=cls._build_information(ecu, framing),
 		)
@@ -583,6 +586,10 @@ def _find_framing (protocol: Protocol | None, ecu: Element) -> Framing | None:
 	if protocol in (Protocol.BOSCH_BCM, Protocol.ISO_9141) and any(parse_request(x, Framing.BCM) for x in requests):
 		return Framing.BCM
 	return None
+
+def _is_frozen (node: CurrentDataNode) -> bool:
+	"""Read with ReadFreezeFrameData: values from when a code was stored, not from now"""
+	return node.request is not None and node.request.service == 0x12
 
 def _duration (text: str) -> str:
 	"""GDS mixes plain seconds, '2 Sec' and Korean ones. Empty if there is no limit"""

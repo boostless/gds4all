@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 from bcm_tests import VariantCheck, variant_check
 from data_types import Module
+from dtc_details import DetailLayout, detail_layout
 from guided_tests import IgnitionData, load_ignition_data
 from selection import load_ecu, load_vehicles
 from special_functions import SpecialFunction, load_special_functions
@@ -70,6 +71,7 @@ class Definition:
     functions: list[SpecialFunction]
     ignition: IgnitionData | None = None
     variant: VariantCheck | None = None     # Bosch BCM only
+    dtc_layout: DetailLayout | None = None  # None if it can't tell more about its codes
 
 
 _cache: dict[str, Definition | None] = {}
@@ -85,7 +87,8 @@ def load_definition(code: str) -> Definition | None:
             if module.communication_setup is not None:
                 definition = Definition(
                     code, module, load_special_functions(element, module.communication_setup.framing),
-                    load_ignition_data(element, module), variant_check(element, module.communication_setup.framing))
+                    load_ignition_data(element, module), variant_check(element, module.communication_setup.framing),
+                    detail_layout(element, module.communication_setup.framing))
         _cache[code] = definition
     return _cache[code]
 

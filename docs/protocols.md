@@ -46,7 +46,19 @@ GDS counts bytes from 1 in the whole frame, header included, two bytes for a CAN
 
 ISO 9141-2 and the ABS, airbag and TCS details agree with [Dante383's notes](https://github.com/Dante383/cascade-rs/tree/main/protocol) from the Hi-Scan Pro firmware (source, derived in an emulator).
 
-DTC status of KWP2000 services 0x13/0x18: bits 5-6 are not detected / stored / intermittent / present, bit 7 is the warning lamp. This isn't the UDS layout that `decode_dtc_status` has (source, same notes).
+DTC status of KWP2000 services 0x13/0x18: bits 5-6 are not detected / stored / pending / present, bit 7 is the warning lamp. This isn't the UDS layout that `decode_dtc_status` has (data: masks and texts of GDS' "DTC Information", and source, same notes).
+
+### More about trouble codes (`dtc_details.py`)
+
+| Request | Answer |
+|---|---|
+| `17 <code>` | `57 01 <code> <status>`, then at PDU offset 10 a counter, at 12, 14 and 16 the operating time (16 bit, steps of 6 minutes) when the code appeared, when codes were erased, and now |
+| `12 00 00` | Freeze frame. `EHSC` has the layout, `ES1G` doesn't. Which code it belongs to isn't known |
+| `01 01` | `41 01 A B C D`, readiness as in SAE J1979 |
+
+GDS has the layout of `17` for later ECUs on CAN, Hi-Scan the same one for K-line Siemens ECUs (data and source). `01 01` is only from the Hi-Scan notes; that it works on `ES1G` too is inferred.
+
+GDS lists the values of `12 00 00` among the live data. They are from when a code was stored, so `Module.freeze_frame` keeps them apart.
 
 ### OpenPort 2.0
 

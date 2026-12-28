@@ -17,6 +17,9 @@ from gkbus.transport import Kwp2000OverCanTransport, Kwp2000OverKLineTransport
 from bcm_tests import CONFIRMED_VARIANTS, VariantCheck, allowed_writes, output_bit
 from data_types import ActuationTestNode, CurrentDataNode, Dtc, Module, Reading, RequestNode
 from dtc import decode_dtc_code, match_dtc
+from dtc_details import (
+    READ_STATUS, READINESS_REQUEST, DetailLayout, DtcReport, decode_detail, decode_readiness, has_readiness,
+)
 from frames import Framing, Request
 from legacy_kline import BCM_READ_COMMANDS, BcmTransport, Iso9141Transport, KLineOnlyChannel
 
@@ -372,6 +375,34 @@ class EcuConnection:
                 for dtc in self._parse_dtcs(response, node):
                     found.setdefault(dtc.header, dtc)
         return list(found.values())
+
+    def read_dtc_report(self, layout: DetailLayout | None) -> DtcReport:
+        """The codes and what else the module knows about them. What it refuses is left out"""
+        report = DtcReport(self.read_dtcs())
+        module = self.module
+
+        def ask(request: Request | bytes) -> bytes:
+            try:
+                return self.send(request) if isinstance(request, Request) else self.execute(request)
+            except NoResponseError:
+                raise
+            except DiagnosticError as e:
+                logger.info('%s', e)
+                return b''
+        try:
+            for dtc in report.dtcs if layout is not None else ():
+                detail = decode_detail(ask(bytes([READ_STATUS]) + dtc.raw_code.to_bytes(2, 'big')), dtc.raw_code, layout)
+                if detail is not None:
+                    report.details[dtc.header] = detail
+            if report.dtcs and module.freeze_frame:
+                response = ask(module.freeze_frame[0].request)
+                readings = ((x, x.decode(response)) for x in module.freeze_frame)
+                report.freeze_frame = [(node, reading) for node, reading in readings if reading is not None]
+            if has_readiness(module):
+                report.readiness = decode_readiness(ask(READINESS_REQUEST))
+        except NoResponseError as e:
+            logger.warning('Reading more about the trouble codes failed: %s', e)  # the codes themselves are here
+        return report
 
     def _further_responses(self, service: int) -> list[bytes]:
         """An ISO 9141-2 frame holds up to three codes, a module with more sends more frames"""

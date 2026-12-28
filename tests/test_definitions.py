@@ -74,7 +74,7 @@ def test_simk43_layout_matches_gkflasher():
 
 def test_nodes_sharing_a_byte_are_all_kept():
     names = [x.name for x in load_definition('EHSC').module.current_data]
-    assert len(names) == 45
+    assert len(names) == 38
     assert {'Cranking Signal', 'Closed Throttle Position', 'Part Load Status'} <= set(names)
 
 
@@ -88,7 +88,7 @@ def test_conversions():
 
 def test_kwp_status():
     assert decode_kwp_dtc_status(0xE0) == ['Present', 'MIL on']
-    assert decode_kwp_dtc_status(0x20) == ['Stored']
+    assert decode_kwp_dtc_status(0x20) == ['Stored'] and decode_kwp_dtc_status(0x40) == ['Pending']
 
 
 def test_coupe_gk_fl2_is_available():

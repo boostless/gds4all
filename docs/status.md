@@ -1,10 +1,11 @@
 # Status
 
-Last updated 2026-12-28, at v0.0.5. Update this file when something here changes.
+Last updated 2026-12-28, after v0.0.5. Update this file when something here changes.
 
 ## Done
 
-- Trouble codes, live data, actuation tests, simple special functions, identification
+- Trouble codes with operating hours, counter, freeze frame and readiness for engine ECUs
+- Live data, actuation tests, simple special functions, identification
 - KWP2000 over CAN and K-line, ISO 9141-2, Bosch BCM (reading)
 - OpenPort 2.0 without an installed driver, other gkbus adapters, simulator
 - Car detection by VIN, vehicle scan with report, guided tests
@@ -30,6 +31,8 @@ The user is going to run the **Car test** on the 2007 Coupe with v0.0.5 and send
 4. Check the live values for plausibility: coolant, battery voltage, rpm 0 with the engine off. Wrong ones point to a wrong offset or variant.
 5. Write what is now confirmed into [protocols.md](protocols.md), and correct "not confirmed on a car" in the README, `legacy_kline.py` and `AGENTS.md` where it no longer holds.
 
+v0.0.5 shows the freeze frame values of `EHSC` as live data and uses the frozen engine speed in the guided tests. Fixed on `main` after it. A recording made with it is still fine, the traffic is the same.
+
 If nothing answered, look in this order: adapter found, battery voltage, `log` lines of the fast init, L-line (does the second attempt behave differently), then timing.
 
 ### Unlocking the BCM tests
@@ -46,14 +49,13 @@ Then add the system id to `CONFIRMED_VARIANTS`, change `test_nothing_is_confirme
 
 In the order they were proposed to the user:
 
-1. More about trouble codes for SIMK43 engines: freeze frame (`12 00 00`), status and age of a code (`17 <code>`), readiness (`01 01`). Described in [Dante383's notes](https://github.com/Dante383/cascade-rs/blob/main/protocol/tiburon-2003-engine-l4.md).
-2. Stored airbag codes. Hi-Scan sends two requests to the airbag module, `18 00 FF 00` for current and `18 01 FF 00` for stored codes. The definition has only one.
-3. Live data: saved sets of values, a viewer for recorded CSV files, faster K-line.
-4. K-line pin selection for adapters that can switch pins, such as the Scanmatik SM2-PRO.
-5. `SIEMENS_DUPLEX` for the engines of the older Coupe RC.
-6. An update notice in the program.
-7. Code signing against the SmartScreen warning. SignPath is free for open source, but the repository has no license, and upstream's authors would have to agree to one. The bundled gkbus and its driver are GPL-3.0.
-8. The release workflow warns that `actions/checkout@v4` and `setup-python@v5` use Node.js 20.
+1. Stored airbag codes. Hi-Scan sends two requests to the airbag module, `18 00 FF 00` for current and `18 01 FF 00` for stored codes. The definition has only one.
+2. Live data: saved sets of values, a viewer for recorded CSV files, faster K-line.
+3. K-line pin selection for adapters that can switch pins, such as the Scanmatik SM2-PRO.
+4. `SIEMENS_DUPLEX` for the engines of the older Coupe RC.
+5. An update notice in the program.
+6. Code signing against the SmartScreen warning. SignPath is free for open source, but the repository has no license, and upstream's authors would have to agree to one. The bundled gkbus and its driver are GPL-3.0.
+7. The release workflow warns that `actions/checkout@v4` and `setup-python@v5` use Node.js 20.
 
 Decided against: translation, dark mode, key programming, coding, ECU flashing (GKFlasher does that).
 

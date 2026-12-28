@@ -89,7 +89,7 @@ def match_dtc(code: bytes, module) -> Dtc | None:
 def decode_kwp_dtc_status(status: int) -> list[str]:
     """Decode statusOfDTC of the KWP2000 services 0x13/0x18 (ISO 14230-3): bits 5-6 are the
     storage state, bit 7 the warning lamp. This isn't the bit layout of UDS (decode_dtc_status)"""
-    state = ['Not detected', 'Stored', 'Intermittent', 'Present'][(status >> 5) & 0x3]
+    state = ['Not detected', 'Stored', 'Pending', 'Present'][(status >> 5) & 0x3]
     return [state, 'MIL on'] if status & 0x80 else [state]
 
 

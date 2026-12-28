@@ -225,3 +225,20 @@ def test_texts():
     assert [_duration(x) for x in ('0', '1', '2 Sec', '10초', '1S On 1S Off Once')] == ['', '1 s', '2 s', '10 s', '1S On 1S Off Once']
     names = [x.name for x in load_definition('EHSC').functions]
     assert 'Freeze Frame Siemens' in names and 'DEVICE NUMBER' not in names
+
+
+def test_code_details(window):
+    connect(window, 'EHSC')
+    page = window.pages['Trouble codes']
+    window.tabs.setCurrentWidget(page)
+    page.read()
+    wait(lambda: page.table.rowCount() == 3)
+    assert page.lower.isVisibleTo(page) and page.freeze.rowCount() == 7 and page.readiness.rowCount() == 7
+    shown = {page.detail.item(r, 0).text(): page.detail.item(r, 1).text() for r in range(page.detail.rowCount())}
+    assert shown['Code'] == page.table.item(0, 0).text() and shown['Times counted'] == '3'
+    page.table.selectRow(2)
+    assert page.detail.item(0, 1).text() == page.table.item(2, 0).text()
+    window.toggle_connection()
+    wait(lambda: not window.online)
+    connect(window, 'ABSK')
+    assert not page.lower.isVisibleTo(page)

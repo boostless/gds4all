@@ -36,6 +36,7 @@ Python 3.12 or newer, gkbus needs it. The UI tests run offscreen (`tests/conftes
 | `connection.py` | `EcuConnection`: connect, request, retry, DTCs, live data, actuation. Thread safe, one request at a time |
 | `legacy_kline.py` | ISO 9141-2 and Bosch BCM on top of gkbus' J2534 adapter |
 | `bcm_tests.py` | Which BCM writes are allowed, and the lock |
+| `dtc_details.py` | Counter, operating hours, freeze frame and readiness of engine ECUs |
 | `special_functions.py` | GDS' step by step procedures, runs the simple ones |
 | `guided_tests.py` | Measuring tests with conditions and an evaluation |
 | `vehicle_id.py` | VIN reading and lookup |

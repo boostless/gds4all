@@ -39,7 +39,7 @@ def test_car_test(recording):
     path, steps, sent = recording
     results = dict(steps)
     assert 'VIN fits Hyundai HD COUPE(GK) 2007 G 2.0 DOHC' in results['Find the car']
-    assert '3 trouble codes' in results['Engine / EHSC (EHSC)'] and '45 of 45 live values' in results['Engine / EHSC (EHSC)']
+    assert '3 trouble codes with details and freeze frame and readiness' in results['Engine / EHSC (EHSC)'] and '38 of 38 live values' in results['Engine / EHSC (EHSC)']
     assert 'not a plain read' in results['Immobilizer / IMMA (IMMA)']
     assert 'variant byte 55 (BCF1N0)' in results['Body control / BCF1 (BCF1)']
     assert len(steps) == 3 + len(CODES)

@@ -7,6 +7,7 @@ from gkbus.exceptions import GkbusException
 from connection import READ_ONLY_SERVICES, DiagnosticError, EcuConnection
 from data_types import Module
 from definitions import bcm_variants
+from dtc_details import DtcReport
 from frames import Framing
 from recorder import Recorder
 from vehicle_id import decode_vin, identify
@@ -68,6 +69,13 @@ def run_car_test(
     return not cancelled()
 
 
+def _describe(report: DtcReport) -> str:
+    text = '{} trouble codes'.format(len(report.dtcs))
+    extras = [name for name, there in (
+        ('details', report.details), ('freeze frame', report.freeze_frame), ('readiness', report.readiness)) if there]
+    return text + (' with {}'.format(' and '.join(extras)) if extras else '')
+
+
 def _read_module(connection: EcuConnection, definition, seconds: float, cancelled: Callable[[], bool]) -> str:
     """Every kind of reading by itself: one that fails says nothing about the others"""
     results = ['Connected']
@@ -91,7 +99,7 @@ def _read_module(connection: EcuConnection, definition, seconds: float, cancelle
     if module.information:
         attempt('identification', lambda: '{} identification values'.format(len(connection.read_identification())))
     if module.dtc_readout is not None:
-        attempt('trouble codes', lambda: '{} trouble codes'.format(len(connection.read_dtcs())))
+        attempt('trouble codes', lambda: _describe(connection.read_dtc_report(definition.dtc_layout)))
 
     nodes = [x for x in module.current_data if x.request and x.request.service in READ_ONLY_SERVICES[module.communication_setup.framing]]
     left_out = len(module.current_data) - len(nodes)

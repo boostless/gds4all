@@ -35,7 +35,7 @@ Everything else [gkbus](https://github.com/Dante383/gkbus) supports shows up in 
 | Tab | |
 |---|---|
 | Overview | Protocol, addresses and wiring of the module, identification |
-| Trouble codes | Read, clear, export. Also lists every code the module can report |
+| Trouble codes | Read, clear, export. For engines also how often and how many engine hours ago, the freeze frame and the emission monitors. Lists every code the module can report |
 | Live data | All values with min/max, plots of up to four, recording to CSV |
 | Guided tests | Ignition (burn time per cylinder), oxygen sensors and idle, with an evaluation. They only measure |
 | Actuation tests | Switch outputs, with a time limit |

@@ -6,7 +6,7 @@ from datetime import datetime
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QLineEdit, QPlainTextEdit, QSplitter, QTableWidgetItem,
+    QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLineEdit, QPlainTextEdit, QSplitter, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
@@ -15,6 +15,7 @@ from connection import READ_SERVICES
 from data_types import Reading
 from frames import Framing
 from dtc import decode_kwp_dtc_status, describe_dtc
+from dtc_details import DtcDetail, DtcReport, has_readiness, hours
 from guided_tests import GuidedTest, TestRun, guided_tests
 from special_functions import EXIT_STEP, run_step
 from ui import theme
@@ -135,23 +136,57 @@ class DtcPage(Page):
         self.read_at = ''
         self.table.setColumnWidth(0, 90)
         self.table.setColumnWidth(2, 170)
+        self.table.itemSelectionChanged.connect(self._show_detail)
         self.summary = label('', 'secondary')
         self.known = QCheckBox('Show every code this module can report')
         self.known.toggled.connect(self.refresh)
         read, self.clear_button = button('Read codes', self.read, 'primary'), button('Clear codes…', self.clear, 'danger')
         self.controls = [read, self.clear_button]
-        self.dtcs = None
+        self.report: DtcReport | None = None
+
+        self.detail = make_table(['Selected code', ''], 0)
+        self.freeze = make_table(['Freeze frame', 'Value'], 0)
+        self.readiness = make_table(['Emission monitors', 'State'], 0)
+        self.detail.setToolTip('Times are hours the engine has run, not hours on the clock')
+        self.freeze.setToolTip('The conditions when a trouble code was stored. The ECU does not say which code it belongs to')
+        self.readiness.setToolTip('Self-tests an emissions inspection looks at. Clearing the codes makes them start over')
+        for table, width in ((self.detail, 100), (self.freeze, 100), (self.readiness, 100)):
+            table.setSortingEnabled(False)
+            table.horizontalHeader().setSortIndicatorShown(False)
+            table.setColumnWidth(1, width)
+        lower = QWidget()
+        layout = QHBoxLayout(lower)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        for table in (self.detail, self.freeze, self.readiness):
+            layout.addWidget(table)
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.addWidget(self.table)
+        splitter.addWidget(lower)
+        splitter.setChildrenCollapsible(False)
+        splitter.setSizes([360, 260])
+        splitter.setStretchFactor(0, 1)
+        self.lower = lower
+
         self.body.addLayout(row(read, self.clear_button, None, filter_box(self.table, 'Filter codes'),
                                 button('Export CSV…', lambda: self.export_table(self.table, 'trouble_codes.csv'))))
         self.body.addLayout(row(self.summary, self.known))
-        self.body.addWidget(self.table, 1)
+        self.body.addWidget(splitter, 1)
+
+    @property
+    def dtcs(self) -> list | None:
+        return self.report.dtcs if self.report else None
 
     def show_definition(self, definition) -> None:
         super().show_definition(definition)
-        self.dtcs = None
+        self.report = None
+        module = definition.module if definition else None
+        # only engines have more to tell
+        self.lower.setVisible(bool(module and (definition.dtc_layout or module.freeze_frame or has_readiness(module))))
         self.refresh()
 
     def refresh(self) -> None:
+        self._show_extras()
         if self.known.isChecked() and self.definition:
             codes = self.definition.module.dtcs
             fill_table(self.table, [[x.header, describe_dtc(x) or '(no description)', '', ''] for x in codes])
@@ -159,7 +194,9 @@ class DtcPage(Page):
             return
         fill_table(self.table, [
             [x.header, describe_dtc(x) or '(unknown code)', status_text(x),
-             '' if x.status is None else '0x{:02X}'.format(x.status)] for x in self.dtcs or []])
+             '' if x.status is None else '0x{:02X}'.format(x.status)] for x in self.dtcs or []], self.dtcs or [])
+        if self.dtcs:
+            self.table.selectRow(0)
         for r in range(self.table.rowCount()):
             item = self.table.item(r, 2)
             color = theme.CRITICAL if 'Present' in item.text() else theme.WARNING
@@ -174,22 +211,52 @@ class DtcPage(Page):
             self.summary.setText('{}, read at {}'.format(
                 'No trouble codes' if not count else '1 trouble code' if count == 1 else '{} trouble codes'.format(count), self.read_at))
 
-    def _show(self, dtcs) -> None:
-        self.dtcs, self.read_at = dtcs, '{:%H:%M:%S}'.format(datetime.now())
+    def _show_extras(self) -> None:
+        report = self.report
+        self.freeze.set_placeholder('Not read yet' if report is None else 'None stored' if not report.dtcs else 'This ECU did not report one')
+        self.readiness.set_placeholder('Not read yet' if report is None else 'This ECU did not report them')
+        self.detail.set_placeholder('Not read yet' if report is None else 'No trouble codes' if not report.dtcs else 'Select a code')
+        fill_plain(self.freeze, [
+            [node.name, (reading.text + ' ' + node.unit).strip()] for node, reading in (report.freeze_frame if report else [])])
+        readiness = report.readiness if report else None
+        fill_plain(self.readiness, [[name, 'Complete' if done else 'Not complete'] for name, done in readiness.monitors] if readiness else [])
+        for r in range(self.readiness.rowCount()):
+            item = self.readiness.item(r, 1)
+            item.setForeground(QColor(theme.GOOD if item.text() == 'Complete' else theme.WARNING))
+        fill_plain(self.detail, [])
+
+    def _show_detail(self) -> None:
+        dtc = row_data(self.table)
+        if self.report is None or dtc is None:
+            return
+        detail = self.report.details.get(dtc.header) or DtcDetail()
+        rows = [['Code', dtc.header]]
+        for name, value in (
+            ('Times counted', detail.count), ('Appeared', detail.minutes_since), ('Codes last cleared', detail.minutes_since_erased),
+        ):
+            if value is not None:
+                rows.append([name, str(value) if name == 'Times counted' else hours(value) + ' ago'])
+        fill_plain(self.detail, rows)
+
+    def _show(self, report) -> None:
+        self.report, self.read_at = report, '{:%H:%M:%S}'.format(datetime.now())
         self.known.setChecked(False)
         self.refresh()
 
     def read(self) -> None:
-        self.engine.with_connection('Reading trouble codes', lambda c: c.read_dtcs(), self._show, self.failed)
+        layout = self.definition.dtc_layout
+        self.engine.with_connection('Reading trouble codes', lambda c: c.read_dtc_report(layout), self._show, self.failed)
 
     def clear(self) -> None:
         if not self.confirm('Clear trouble codes', 'Clear the trouble codes of {}?\n\nCodes and their freeze frames cannot be '
-                            'brought back. Export them first if you need them. Ignition on, engine off.'.format(self.definition.code), 'Clear codes'):
+                            'brought back. Export them first if you need them. The emission monitors start over, which matters before an '
+                            'inspection. Ignition on, engine off.'.format(self.definition.code), 'Clear codes'):
             return
+        layout = self.definition.dtc_layout
 
         def work(connection):
             connection.clear_dtcs()
-            return connection.read_dtcs()
+            return connection.read_dtc_report(layout)
         self.engine.with_connection('Clearing trouble codes', work, self._show, self.failed)
 
 

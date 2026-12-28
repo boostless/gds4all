@@ -72,6 +72,17 @@ class SimulatedModule:
         nodes = [x for x in self.module.current_data if x.request and x.request.pdu == pdu]
         if nodes:
             return self._current_data(positive + pdu[1:2], nodes)
+        if service in (0x12, 0x17) and not self.dtcs:
+            return bytes([0x7F, service, 0x12])
+        nodes = [x for x in self.module.freeze_frame if x.request.pdu == pdu]
+        if nodes:
+            return self._current_data(positive + pdu[1:2], nodes)
+        if service == 0x17 and len(pdu) == 3:
+            status = dict(self.dtcs).get(int.from_bytes(pdu[1:3], 'big'), 0)
+            stamps = b''.join(x.to_bytes(2, 'big') for x in (1200 - 25 * (pdu[2] % 7 + 1), 700, 1200))
+            return b'\x57\x01' + pdu[1:3] + bytes([status]) + bytes(5) + bytes([3, 0]) + stamps
+        if pdu == b'\x01\x01':
+            return b'\x41\x01' + bytes([0x80 | len(self.dtcs) if self.dtcs else 0, 0x07, 0x65, 0x04 if self.dtcs else 0x25])
         information = [x for x in self.module.information if x.node.request.pdu == pdu]
         if information:
             size = max(x.offset + x.size for x in information)
