@@ -23,7 +23,7 @@ from frames import BCM_MODULE, BCM_TESTER, ISO9141_HEADER, ISO9141_RESPONSE, che
 #: pin drives a relay in the BCM that switches the K-line between the BCM and the other modules
 K_LINE_ONLY = 0x1000
 
-#: the BCM's memory read, session start and session end. 0x51 writes its memory and is never sent
+#: the BCM's memory read, session start and session end. 0x51 writes its memory, see bcm_tests
 BCM_READ_COMMANDS = frozenset({0x50, 0x52, 0x60})
 
 
@@ -130,13 +130,17 @@ class Iso9141Transport(FrameTransport):
 
 
 class BcmTransport(FrameTransport):
-    """Reads the memory of the Bosch BCM. Writing it is how GDS runs the BCM's actuation tests; as
-    nobody has checked those addresses, this refuses to send anything but reads."""
+    """Reads the memory of the Bosch BCM. Writes are refused unless exactly this one was allowed
+    before, so that a mistake elsewhere can't get through to the car."""
 
     timing = KLineTiming(p3_min=70, p4_min=5)
 
+    def __init__(self, device):
+        super().__init__(device)
+        self.allowed_writes: frozenset[bytes] = frozenset()
+
     def build_frame(self, pdu: bytes) -> bytes:
-        if pdu[0] not in BCM_READ_COMMANDS:
+        if pdu[0] not in BCM_READ_COMMANDS and pdu not in self.allowed_writes:
             raise ChannelException('Command 0x{:02X} could change the BCM and is not sent'.format(pdu[0]))
         frame = bytes([len(pdu) + 1, BCM_TESTER]) + pdu
         return frame + bytes([checksum(frame)])

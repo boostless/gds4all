@@ -14,6 +14,7 @@ from gkbus.exceptions import ChannelException, GkbusException, TimeoutException
 from gkbus.protocol.kwp2000.kwp2000_negative_status import Kwp2000NegativeStatus
 from gkbus.transport import Kwp2000OverCanTransport, Kwp2000OverKLineTransport
 
+from bcm_tests import CONFIRMED_VARIANTS, VariantCheck, allowed_writes, output_bit
 from data_types import ActuationTestNode, CurrentDataNode, Dtc, Module, Reading, RequestNode
 from dtc import decode_dtc_code, match_dtc
 from frames import Framing, Request
@@ -442,9 +443,45 @@ class EcuConnection:
                 readings[id(node)] = node.decode(response)
         return readings
 
-    def start_actuation(self, test: ActuationTestNode) -> None:
+    def read_bcm_variant(self, check: VariantCheck) -> int:
+        """The byte that tells the BCM's variants apart"""
+        response = self.send(check.request)
+        if len(response) != 4:
+            raise DiagnosticError('The BCM answered the variant check with {}'.format(response.hex(' ').upper()))
+        return response[3]
+
+    def unlock_bcm(self, module: Module, check: VariantCheck | None) -> str | None:
+        """Allow the output tests of this definition if this is the BCM they are for.
+
+        :return: why they stay locked, None if they are unlocked
+        """
+        with self._lock:
+            if not isinstance(self.transport, BcmTransport):
+                return 'Not connected to a Bosch BCM'
+            self.transport.allowed_writes = frozenset()
+            if self.read_only:
+                return 'This connection only reads'
+            if check is None:
+                return 'The definition does not say how to recognize this BCM'
+            found = self.read_bcm_variant(check)
+            if found != check.expected:
+                return 'This BCM reports variant {:02X}, the tests are for {:02X}'.format(found, check.expected)
+            if module.system_id not in CONFIRMED_VARIANTS and not getattr(self._device, 'simulated', False):
+                return 'Variant {} ({:02X}) matches, but has not been confirmed with a recording from a car yet'.format(
+                    module.system_id, found)
+            self.transport.allowed_writes = allowed_writes(module)
+            return None
+
+    def start_actuation(self, test: ActuationTestNode) -> str:
+        """:return: a remark about how it went, or an empty string"""
         for node in test.start_requests:
             self.send(node)
+        if not isinstance(self.transport, BcmTransport):
+            return ''
+        time.sleep(0.2)
+        state = self.send(test.start_requests[0])
+        switched = len(state) == 4 and state[3] & (output_bit(test) or 0)
+        return 'the BCM reports it as on' if switched else 'but the BCM does not report it as on'
 
     def stop_actuation(self, test: ActuationTestNode) -> None:
         """Hand the output back to the module"""

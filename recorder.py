@@ -95,6 +95,8 @@ class ReplayModule(SimulatedModule):
 
 
 class ReplayDevice(SimulatedDevice):
+    simulated = False   # its answers are those of a real car, so it is treated like one
+
     def __init__(self, path: str):
         """:raises ValueError: not a recording"""
         super().__init__()

@@ -13,6 +13,8 @@ from PySide6.QtCore import QObject, Signal
 from car_test import run_car_test
 from connection import DiagnosticError, EcuConnection
 from data_types import ActuationTestNode, CurrentDataNode, Module
+from definitions import bcm_variants
+from frames import Framing
 from recorder import Recorder, ReplayDevice
 from simulator import SimulatedDevice
 from vehicle_id import identify
@@ -33,7 +35,7 @@ class Engine(QObject):
     traffic = Signal(float, str, str, str) # time, module, direction, hex
     readings = Signal(float, object)       # time, {id(node): Reading | None}
     voltage = Signal(float)
-    actuation = Signal(object, str)        # test or None, why it ended
+    actuation = Signal(object, str)        # test or None, a remark or why it ended
     _deliver = Signal(object, object)
 
     def __init__(self) -> None:
@@ -51,6 +53,7 @@ class Engine(QObject):
         self._failures = 0
         self._last_voltage = 0.0
         self._quit = False
+        self.bcm_lock = ''              # why the tests of the connected BCM are locked, empty if they aren't
         self.cancel = threading.Event()  # checked by long jobs
         self._thread = threading.Thread(target=self._run, name='diagnostics', daemon=True)
         self._thread.start()
@@ -223,6 +226,12 @@ class Engine(QObject):
                 except DiagnosticError as e:
                     problems.append('{}: {}'.format(definition.code, e))
                     continue
+                try:
+                    definition = self._check_bcm(connection, definition)
+                except DiagnosticError as e:
+                    connection.disconnect()
+                    problems.append('{}: {}'.format(definition.code, e))
+                    continue
                 self._connection, self._failures, self._last_voltage = connection, 0, 0.0
                 self.connected.emit(definition, self._device.description())
                 return definition
@@ -230,6 +239,19 @@ class Engine(QObject):
         finally:
             if self._connection is None:
                 self._close_device()  # let the cable be re-plugged or used by something else
+
+    def _check_bcm(self, connection: EcuConnection, definition):
+        """Find out which variant of a Bosch BCM this is and whether its tests may run"""
+        self.bcm_lock = ''
+        if definition.module.communication_setup.framing != Framing.BCM:
+            return definition
+        variants = bcm_variants(definition)
+        if variants:
+            found = connection.read_bcm_variant(variants[0].variant)
+            definition = next((x for x in variants if x.variant.expected == found), definition)
+            connection.module = definition.module
+        self.bcm_lock = connection.unlock_bcm(definition.module, definition.variant) or ''
+        return definition
 
     def _close(self, reason: str) -> None:
         connection, self._connection = self._connection, None
@@ -247,6 +269,8 @@ class Engine(QObject):
     def _start_test(self, connection: EcuConnection, test: ActuationTestNode, seconds: float) -> None:
         if self._test is not None:
             self._stop_test('Another test was started')
+        if self.bcm_lock:
+            raise DiagnosticError('This test is locked. {}'.format(self.bcm_lock))
         problem = connection.check_actuation_conditions(test)
         if problem:
             raise DiagnosticError(problem)
@@ -255,11 +279,11 @@ class Engine(QObject):
         self._test_deadline = time.monotonic() + seconds
         self._test_repeat = time.monotonic() + 1
         try:
-            connection.start_actuation(test)
+            remark = connection.start_actuation(test)
         except DiagnosticError:
             self._stop_test('Not started')
             raise
-        self.actuation.emit(test, '')
+        self.actuation.emit(test, remark)
 
     def _stop_test(self, reason: str, connection: EcuConnection | None = None) -> None:
         test, connection = self._test, connection or self._connection

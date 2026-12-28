@@ -71,7 +71,6 @@ def test_bcm_is_never_written_to(connect):
     with pytest.raises(NoResponseError, match='not sent'):
         connection.execute(b'\x51\xFF\x20\x02')
     assert len(ecu.requests) == before
-    assert not any(x.runnable for x in connection.module.actuation_tests)
 
 
 def test_frames():

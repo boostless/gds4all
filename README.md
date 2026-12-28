@@ -10,7 +10,7 @@ This project is supported by [OpenGK.org](https://opengk.org)
 
 ## Installation
 
-**Windows:** download the installer from the [releases](https://github.com/boostless/gds4all/releases), or the portable zip. The installer isn't signed, so Windows SmartScreen may warn about it.
+**Windows:** download the installer from the [releases](https://github.com/boostless/gds4all/releases), or the portable zip. The program isn't signed, so Windows SmartScreen warns about it. To avoid that with the portable version, unblock the zip before extracting it: right click, Properties, tick Unblock. Do that only with a file from the releases page here, `SHA256SUMS.txt` there tells whether it is the original: `Get-FileHash gds4all-*-portable.zip`.
 
 **From source**, with Python 3.12 or newer:
 
@@ -49,7 +49,7 @@ Actuation tests are refused while the vehicle moves, or when the engine runs and
 ### Limits
 
 - About 80% of the definitions use a supported protocol: KWP2000 over CAN or K-line, ISO 9141-2 with 5-baud init, and the Bosch BCM. The last two need a J2534 adapter like the OpenPort 2.0 and haven't been confirmed on a car. They build on what [Dante383](https://github.com/Dante383/cascade-rs) found in the Hi-Scan Pro firmware.
-- The Bosch BCM is only read. GDS runs its tests by writing to its memory. While connected, pin 15 is grounded, which switches the K-line of the Coupe GK to the BCM.
+- The output tests of the Bosch BCM are built in but locked, as they write to its memory. They only open for a variant that a recording from a car has confirmed (`CONFIRMED_VARIANTS` in `bcm_tests.py`), and none has been yet. While connected, pin 15 is grounded, which switches the K-line of the Coupe GK to the BCM.
 - Connecting only opens sessions and reads. Definitions that switch outputs or start routines at that point are connected to without that.
 - The OpenPort 2.0 only does K-line on OBD pins 7 and 15. Modules on other pins, like ABS (8) and airbag (12) of the Coupe GK, need an adapter lead. One that joins pins 7, 8 and 12 of the car to pin 7 of the cable reaches them all, as they have different addresses. Leave pin 15 out of it: on the GK, grounding it [switches the K-line over to the BCM](https://opengk.org/index.php?title=L-line).
 - The ignition test only works with ECU software versions GDS lists. GDS' own oxygen sensor and idle tests also command the engine, but the values for that aren't in the definitions, so the ones here watch the idling engine instead.

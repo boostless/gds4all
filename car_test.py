@@ -6,6 +6,8 @@ from gkbus.exceptions import GkbusException
 
 from connection import READ_ONLY_SERVICES, DiagnosticError, EcuConnection
 from data_types import Module
+from definitions import bcm_variants
+from frames import Framing
 from recorder import Recorder
 from vehicle_id import decode_vin, identify
 
@@ -60,16 +62,16 @@ def run_car_test(
                 report(name, 'Not connected: {}'.format(e))
                 continue
             try:
-                report(name, _read_module(connection, seconds if system.group == 'ENGINE' else 0, cancelled))
+                report(name, _read_module(connection, definition, seconds if system.group == 'ENGINE' else 0, cancelled))
             finally:
                 connection.disconnect()
     return not cancelled()
 
 
-def _read_module(connection: EcuConnection, seconds: float, cancelled: Callable[[], bool]) -> str:
+def _read_module(connection: EcuConnection, definition, seconds: float, cancelled: Callable[[], bool]) -> str:
     """Every kind of reading by itself: one that fails says nothing about the others"""
     results = ['Connected']
-    module = connection.module
+    module = definition.module
 
     def attempt(what: str, read: Callable[[], str]) -> None:
         try:
@@ -77,6 +79,15 @@ def _read_module(connection: EcuConnection, seconds: float, cancelled: Callable[
         except DiagnosticError as e:
             results.append('{} failed: {}'.format(what, e))
 
+    def variant() -> str:
+        variants = bcm_variants(definition)
+        if not variants:
+            return 'variant cannot be told'
+        found = connection.read_bcm_variant(variants[0].variant)
+        names = [x.module.system_id for x in variants if x.variant.expected == found]
+        return 'variant byte {:02X} ({})'.format(found, ', '.join(names) or 'unknown')
+    if module.communication_setup.framing == Framing.BCM:
+        attempt('variant', variant)
     if module.information:
         attempt('identification', lambda: '{} identification values'.format(len(connection.read_identification())))
     if module.dtc_readout is not None:

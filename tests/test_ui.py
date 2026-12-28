@@ -129,3 +129,31 @@ def test_car_test_and_replay(window, tmp_path, monkeypatch):
     codes = window.pages['Trouble codes']
     codes.read()
     wait(lambda: codes.table.rowCount() == 3)
+
+
+def test_bcm_output_test(window):
+    page = window.pages['Actuation tests']
+    connect(window, 'BCF1')
+    assert page.definition.code == 'BCF1N0'  # by its variant byte
+    ecu = window.engine._device.ecu
+    lamp = next(x for x in page.definition.module.actuation_tests if x.name == 'Turn Signal Lamp-Left')
+    window.engine.start_test(lamp, 0.5, pytest.fail)
+    wait(lambda: 'reports it as on' in page.state.text())
+    wait(lambda: 'Time limit' in page.state.text())
+    assert ecu.memory[0xFF02] == 0
+    window.toggle_connection()
+    wait(lambda: not window.online)
+    assert not page.start_button.isEnabled() and 'Locked' in page.lock.text()
+
+
+def test_bcm_is_locked_on_a_car(window, monkeypatch):
+    monkeypatch.setattr('simulator.SimulatedDevice.simulated', False)
+    page = window.pages['Actuation tests']
+    connect(window, 'BCF1')
+    assert 'not been confirmed' in page.lock.text() and not page.start_button.isEnabled()
+    lamp = next(x for x in page.definition.module.actuation_tests if x.name == 'Turn Signal Lamp-Left')
+    refused = []
+    window.engine.start_test(lamp, 5, refused.append)
+    wait(lambda: refused)
+    assert 'locked' in refused[0] and page.state.text() == 'No test running'  # no alarm about a failed stop either
+    assert not [x for x in window.engine._device.ecu.requests if x[0] == 0x51]

@@ -1,10 +1,14 @@
 """The vehicle list and the module definitions, without any user interaction."""
+import os
+import re
 from dataclasses import dataclass, field
 
+from bcm_tests import VariantCheck, variant_check
 from data_types import Module
 from guided_tests import IgnitionData, load_ignition_data
 from selection import load_ecu, load_vehicles
 from special_functions import SpecialFunction, load_special_functions
+from utils import definition_path
 
 
 @dataclass
@@ -46,6 +50,7 @@ class Definition:
     module: Module
     functions: list[SpecialFunction]
     ignition: IgnitionData | None = None
+    variant: VariantCheck | None = None     # Bosch BCM only
 
 
 _cache: dict[str, Definition | None] = {}
@@ -61,6 +66,14 @@ def load_definition(code: str) -> Definition | None:
             if module.communication_setup is not None:
                 definition = Definition(
                     code, module, load_special_functions(element, module.communication_setup.framing),
-                    load_ignition_data(element, module))
+                    load_ignition_data(element, module), variant_check(element, module.communication_setup.framing))
         _cache[code] = definition
     return _cache[code]
+
+
+def bcm_variants(definition: Definition) -> list[Definition]:
+    """The definitions a BCM code stands for, which its variant byte tells apart. load_definition()
+    just takes the largest"""
+    base = re.sub(r'[DGN]0$', '', definition.code)
+    found = [load_definition(base + x) for x in ('D0', 'G0', 'N0') if os.path.isfile(definition_path(base + x + '.xml'))]
+    return [x for x in found if x is not None and x.variant is not None]

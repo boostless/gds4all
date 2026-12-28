@@ -38,6 +38,7 @@ class SimulatedModule:
         self.module = module
         self.started = time.monotonic()
         self.vin = SIMULATED_VIN
+        self.memory = {0x0843: 0x55}  # Bosch BCM of a 2.0
         self.requests: list[bytes] = []  # everything received, for tests
         known = [x for x in module.dtcs if x.raw_code]
         self.dtcs = [(x.raw_code, status) for x, status in zip(known[4::max(len(known) // 3, 1)], (0xE0, 0x20, 0x40))]
@@ -90,10 +91,16 @@ class SimulatedModule:
         return bytes([0x7F, service, 0x11])
 
     def _bcm(self, pdu: bytes) -> bytes:
+        if pdu[0] == 0x51:
+            self.memory[int.from_bytes(pdu[1:3], 'big')] = pdu[3]
+        if pdu[0] != 0x50:
+            return bytes([pdu[0] + 1])
+        address = int.from_bytes(pdu[1:3], 'big')
         nodes = [x for x in self.module.current_data if x.request and x.request.pdu == pdu]
-        if nodes:
-            return self._current_data(b'\x56' + pdu[1:3], nodes)
-        return bytes([pdu[0] + 6]) + pdu[1:3] + b'\xAA' if pdu[0] == 0x50 else bytes([pdu[0] + 1])
+        answer = self._current_data(b'\x56' + pdu[1:3], nodes) if nodes \
+            else b'\x56' + pdu[1:3] + bytes([self.memory.get(address, 0)])
+        value, mask = self.memory.get(address + 1, 0), self.memory.get(address + 2, 0)
+        return answer[:3] + bytes([answer[3] & ~mask | value & mask]) + answer[4:]
 
     def _dtcs(self, positive: bytes, service: int) -> bytes:
         readout = self.module.dtc_readout
@@ -284,6 +291,8 @@ class SimulatedCanChannel(CanChannel):
 
 class SimulatedDevice:
     """Stands in for a gkbus device"""
+
+    simulated = True    # no car that could be harmed
 
     def __init__(self):
         self.ecu: SimulatedModule | None = None

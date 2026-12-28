@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from bcm_tests import bcm_tests
 from connection import READ_SERVICES
 from data_types import Reading
 from frames import Framing
@@ -103,7 +104,7 @@ class OverviewPage(Page):
             len(module.current_data), len(module.dtcs), len(module.actuation_tests), len(definition.functions)))
         notes = [setup.unsupported_reason or pin_warning(setup)]
         if setup.framing == Framing.BCM:
-            notes.append('This module is only read. GDS runs its tests by writing to its memory, which this tool does not do.')
+            notes.append('The output tests of this module are locked until its variant has been confirmed on a car. Reading works.')
         warning = '\n'.join(x for x in notes if x)
         self.warning.setText(warning)
         self.warning.setVisible(bool(warning))
@@ -518,6 +519,9 @@ class ActuationPage(Page):
             'and belts. Every test is stopped after the time limit, when you disconnect and when you close the program.', 'warning'))
         self.body.addLayout(row(self.start_button, self.stop_button, label('Stop after'), self.seconds, None,
                                 filter_box(self.table, 'Filter tests')))
+        self.lock = label('', 'secondary')
+        self.lock.hide()
+        self.body.addWidget(self.lock)
         self.body.addWidget(self.table, 1)
         self.body.addWidget(self.state)
         engine.actuation.connect(self.changed)
@@ -526,23 +530,43 @@ class ActuationPage(Page):
         super().show_definition(definition)
         tests = definition.module.actuation_tests if definition else []
         # without a way to switch it off again it isn't offered
-        tests = [x for x in tests if x.runnable]
+        tests = [x for x in tests if x.runnable] or (bcm_tests(definition.module) if definition else [])
+        self._show_lock()
         fill_table(self.table, [
             [x.name, x.start_condition or '–', x.time if x.time not in ('', '0') else 'Until stopped',
              ', '.join(n.request.pdu.hex(' ').upper() for n in x.start_requests)] for x in tests], tests)
+
+    def _is_bcm(self) -> bool:
+        return self.definition is not None and self.definition.module.communication_setup.framing == Framing.BCM
+
+    def _show_lock(self) -> None:
+        reason = ''
+        if self._is_bcm():
+            reason = self.engine.bcm_lock if self.online else 'Connect to find out which BCM this is'
+        self.lock.setText('Locked: {}.'.format(reason))
+        self.lock.setVisible(bool(reason))
+        self.start_button.setEnabled(self.online and not reason)
+
+    def set_online(self, online: bool) -> None:
+        super().set_online(online)
+        self._show_lock()
 
     def start(self) -> None:
         test = row_data(self.table)
         if test is None:
             self.failed('Select a test first.')
             return
-        if self.confirm('Run actuation test', 'Run "{}" for up to {:g} s?\n\nRequired: {}'.format(
-                test.name, self.seconds.value(), test.start_condition or 'not stated in the definition'), 'Run test'):
+        text = 'Run "{}" for up to {:g} s?\n\nRequired: {}'.format(
+            test.name, self.seconds.value(), test.start_condition or 'not stated in the definition')
+        if self._is_bcm():
+            text += ('\n\nThis forces an output of the body control module. If the connection breaks, it may stay that way until '
+                     'the BCM loses power. Stand still, keep hands clear of the wipers, and keep a key outside the car.')
+        if self.confirm('Run actuation test', text, 'Run test'):
             self.engine.start_test(test, self.seconds.value(), self.failed)
 
     def changed(self, test, reason: str) -> None:
         self.stop_button.setEnabled(test is not None)
-        self.state.setText('Running: {}'.format(test.name) if test else 'Test ended: {}'.format(reason))
+        self.state.setText('Running: {}{}'.format(test.name, ', ' + reason if reason else '') if test else 'Test ended: {}'.format(reason))
         if test is None and reason.startswith('STOP WAS NOT'):
             self.failed(reason)
 
