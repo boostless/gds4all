@@ -71,22 +71,23 @@ GDS lists the values of `12 00 00` among the live data. They are from when a cod
 | Pin | Use |
 |---|---|
 | 6, 14 | CAN |
-| 7 | K-line: engine, transmission, immobilizer, BCM |
+| 7 | K-line: engine, transmission, immobilizer, BCM, probably headlight levelling |
 | 8 | K-line: ABS/ESP |
 | 12 | K-line: airbag |
-| 1 | K-line: headlight levelling (inferred from the channel) |
 | 15 | [Relay in the BCM](https://opengk.org/index.php?title=L-line): grounded sends the K-line to the BCM, open to the ECU |
 
-8 and 12 are from a wiring diagram in the Hi-Scan kit and from the [OpenGK wiki](https://opengk.org/index.php?title=Data_link_connector_(OBD2)). The mapping from GDS' `k_linech` to pins (`KLINE_CHANNEL_PINS`) was found by comparing the systems on each channel with Hyundai's pin table: channels 4 to 10 are pins 7 to 13.
+8 and 12 are from a wiring diagram in the Hi-Scan kit and from the [OpenGK wiki](https://opengk.org/index.php?title=Data_link_connector_(OBD2)). The mapping from GDS' `k_linech` to pins (`KLINE_CHANNEL_PINS`) was found by comparing the systems on each channel with Hyundai's pin table: channels 4 to 10 are pins 7 to 13. Channel 0, used by the headlight levelling, is left open: the table suggests pin 1, the cascade notes say Hi-Scan uses the engine line, pin 7.
 
 ## ECUs of the 2007 Coupe 2.0
 
 | System | Candidates |
 |---|---|
-| Engine, EOBD | `ES1G` (CAN 7E0/7E8) or `EHSC` (K-line 0x11). Not known which one the target car has |
+| Engine, EOBD | `ES1G` (CAN 7E0/7E8) or `EHSC` (K-line 0x11). Probably `ES1G`, see below |
 | ABS/ESP | `ABSK` (KWP2000, 0x28) or `ABS9` (ISO 9141-2, init 0x30) |
-| Airbag | `BAGI` (KWP2000, 0x58) or `BAG5` (ISO 9141-2, init 0x36) |
+| Airbag | `BAGI` (KWP2000, 0x58) or `BAG5` (ISO 9141-2, init 0x36). Probably `BAGI` |
 | BCM | `BCF1` or `BCM0` |
+
+The emulator author's [notes](https://github.com/Dante383/cascade-refreshed/blob/HEAD/docs/cars) list what the Hi-Scan firmware does per car (source, not from a car): the four-cylinder Tiburon uses K-line for 2003-2006 and **CAN from 2007**, the airbag from 2007 only `80 58 F1 01 81`, ABS first `28` and then a 5-baud init at `30`, the BCM `05 EA 52 23 45 00 A9` on the engine line at 10400 baud. A car built around the change may still have the older ECU, and GDS lists both for 2007.
 
 GK from 2002 to 2006: the same families, engine always on K-line. RC (1997-2001) engines mostly use `SIEMENS_DUPLEX`, which isn't supported, nor is anything in the S-Coupe (data).
 

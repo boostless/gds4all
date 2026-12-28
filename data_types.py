@@ -303,9 +303,10 @@ class SupportedFunction(GdsDataClass):
 	description: str | None = None
 
 #: GDS VCI K-line channel -> OBD pin. GDS doesn't spell this out: the systems using each channel were
-#: compared with the pin table of Hyundai's 16 pin DLC cable (Hi-Scan Pro operation guide) - TCU 1,
-#: ECS 3, engine 7, ABS 8, ASC 9, A/C 11, airbag 12. Channels without such a match are left out
-KLINE_CHANNEL_PINS = {0x0001: 1, 0x0004: 3, 0x0010: 7, 0x0020: 8, 0x0040: 9, 0x0100: 11, 0x0200: 12}
+#: compared with the pin table of Hyundai's 16 pin DLC cable (Hi-Scan Pro operation guide) -
+#: ECS 3, engine 7, ABS 8, ASC 9, A/C 11, airbag 12. Channels without such a match are left out,
+#: and so is 0x0001: the table suggests pin 1, but Hi-Scan reaches the headlight levelling on it over pin 7
+KLINE_CHANNEL_PINS = {0x0004: 3, 0x0010: 7, 0x0020: 8, 0x0040: 9, 0x0100: 11, 0x0200: 12}
 #: the same for the L-line. It follows the K-line numbering, channel 12 is pin 15
 LLINE_PIN_15 = 0x1000
 

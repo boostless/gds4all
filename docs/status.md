@@ -1,6 +1,6 @@
 # Status
 
-Last updated 2026-12-28, after v0.0.5. Update this file when something here changes.
+Last updated 2026-12-28, after v0.0.6. Update this file when something here changes.
 
 ## Done
 
@@ -15,7 +15,7 @@ Last updated 2026-12-28, after v0.0.5. Update this file when something here chan
 
 ## Waiting for the car
 
-The user is going to run the **Car test** on the 2007 Coupe with v0.0.5 and send the `.jsonl` file. Expected: one of `ES1G` and `EHSC` connects, the transmission doesn't (it is a manual), ABS, airbag and headlight levelling are skipped without an adapter lead.
+The user is going to run the **Car test** on the 2007 Coupe with v0.0.6 and send the `.jsonl` file. Expected: one of `ES1G` and `EHSC` connects, more likely `ES1G` over CAN, the transmission doesn't (it is a manual), ABS and airbag are skipped without an adapter lead. v0.0.6 skips the headlight levelling too, later versions try it on pin 7.
 
 ### What to do with a recording
 
@@ -63,6 +63,7 @@ Decided against: translation, dark mode, key programming, coding, ECU flashing (
 
 - [gkbus](https://github.com/Dante383/gkbus), [GKFlasher](https://github.com/Dante383/GKFlasher): transport library, SIMK43 engine ECUs. GKFlasher has nothing about the BCM
 - [cascade-rs](https://github.com/Dante383/cascade-rs) `protocol/`: ABS, airbag, TCS and engine of the 2003 Tiburon
+- [cascade-refreshed](https://github.com/Dante383/cascade-refreshed) `docs/cars`: protocol, line and first frames per car and module, from the 2014 emulator. The rest is superseded by cascade-rs. Don't download its ROMs
 - [openport-j2534](https://github.com/bisak/openport-j2534) `docs/`: what the OpenPort can and can't do
 - [OpenGK wiki](https://opengk.org/index.php?title=Main_Page): pins, L-line, BCM hardware
 - `hiscan-pro/`, only on the user's computer: Hi-Scan Pro manual, wiring diagram, firmware. Its programs were never run

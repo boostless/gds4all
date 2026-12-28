@@ -99,3 +99,4 @@ def test_coupe_gk_fl2_is_available():
     assert load_definition('ES1G').module.communication_setup.is_can
     pins = {x: load_definition(x).module.communication_setup.kline_pin for x in ('EHSC', 'ABSK', 'BAGI')}
     assert pins == {'EHSC': 7, 'ABSK': 8, 'BAGI': 12}  # as in the 2005-2008 wiring diagram
+    assert load_definition('HLS0').module.communication_setup.kline_pin is None  # the sources disagree
