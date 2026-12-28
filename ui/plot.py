@@ -13,12 +13,13 @@ LEFT, RIGHT, HEADER, TITLE, FOOTER = 64, 14, 34, 22, 20
 
 
 class PlotStack(QWidget):
-    def __init__(self) -> None:
+    def __init__(self, empty: str) -> None:
         super().__init__()
+        self._empty = empty
         self._series: dict[int, tuple] = {}  # key: (node, deque of (time, value, text))
         self._hover: float | None = None
         self.setMouseTracking(True)
-        self.setMinimumWidth(280)
+        self.setMinimumWidth(240)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def set_nodes(self, nodes: list) -> None:
@@ -53,8 +54,7 @@ class PlotStack(QWidget):
         painter.fillRect(self.rect(), QColor(theme.SURFACE))
         if not self._series:
             painter.setPen(QColor(theme.INK_SECONDARY))
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
-                             'Tick "Plot" on up to four values to chart them')
+            painter.drawText(self.rect().adjusted(24, 24, -24, -24), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, self._empty)
             return
         latest = max((p[-1][0] for _, p in self._series.values() if p), default=time.time())
         height = (self.height() - FOOTER) / len(self._series)

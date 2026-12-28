@@ -2,9 +2,12 @@
 import time
 
 import pytest
+from gkbus.exceptions import GkbusException
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import QApplication
 
+from data_types import _duration
+from definitions import load_definition
 from frames import Framing
 from ui import theme
 from ui.engine import SIMULATOR
@@ -157,3 +160,68 @@ def test_bcm_is_locked_on_a_car(window, monkeypatch):
     wait(lambda: refused)
     assert 'locked' in refused[0] and page.state.text() == 'No test running'  # no alarm about a failed stop either
     assert not [x for x in window.engine._device.ecu.requests if x[0] == 0x51]
+
+
+def test_nothing_else_runs_beside_a_scan(window):
+    page = window.pages['Vehicle scan']
+    page.scan()
+    assert not window.connect_button.isEnabled() and not window.sidebar.isEnabled() and not window.adapter.isEnabled()
+    assert page.cancel_button.isEnabled() and not window.pages['Car test'].isEnabled()
+    page.cancel_button.click()
+    wait(lambda: page.scan_button.isEnabled(), 20)
+    assert window.connect_button.isEnabled() and window.sidebar.isEnabled()
+    assert all(x['definition'] or x['problem'] for x in page.results)  # the one it was at isn't reported as fine
+
+
+def test_filter_survives_new_rows(window):
+    connect(window, 'EHSC')
+    page = window.pages['Trouble codes']
+    page.table.filter_text = 'p0262'
+    page.read()
+    wait(lambda: page.table.rowCount() == 3)
+    assert [page.table.item(r, 0).text() for r in range(3) if not page.table.isRowHidden(r)] == ['P0262']
+    page.read_at = '01:02:03'
+    page.known.setChecked(True)
+    page.known.setChecked(False)
+    assert 'read at 01:02:03' in page.summary.text()
+
+
+def test_typed_model_is_only_a_search(window):
+    window.model.setEditText('nonsense')
+    assert 'nonsense' not in window._vehicle_name()
+    window._finish_model()
+    assert window.model.currentText() == 'HD COUPE(GK)'
+    window.model.setEditText('sonata(nf)')
+    window._finish_model()
+    assert window.model.currentText() == 'SONATA(NF)' and 'SONATA(NF)' in window._vehicle_name()
+
+
+def test_adapter_problems_are_told_apart(window, monkeypatch):
+    def missing(port):
+        raise GkbusException('PassThruOpen failed: ERR_DEVICE_NOT_CONNECTED')
+    monkeypatch.setattr('ui.engine.find_device', missing)
+    shown = []
+    monkeypatch.setattr('ui.main_window.QMessageBox.warning', lambda parent, title, text: shown.append((title, text)))
+    window.adapter.addItem('Broken', 'broken')
+    window.adapter.setCurrentIndex(window.adapter.findData('broken'))
+    window.toggle_connection()
+    wait(lambda: shown)
+    assert shown[0][0] == 'Adapter' and 'Plug it into the computer' in shown[0][1]
+    assert not window.connecting
+
+
+def test_a_connected_openport_wins_over_the_simulator(window, monkeypatch):
+    class Cable:
+        port = 'j2534:OpenPort 2.0'
+
+        def description(self):
+            return 'J2534 OpenPort 2.0'
+    monkeypatch.setattr('ui.main_window.discover', lambda: [Cable()])
+    window.refresh_adapters()
+    assert window.adapter.currentData() == 'j2534:openport'
+
+
+def test_texts():
+    assert [_duration(x) for x in ('0', '1', '2 Sec', '10초', '1S On 1S Off Once')] == ['', '1 s', '2 s', '10 s', '1S On 1S Off Once']
+    names = [x.name for x in load_definition('EHSC').functions]
+    assert 'Freeze Frame Siemens' in names and 'DEVICE NUMBER' not in names

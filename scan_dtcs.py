@@ -1,4 +1,5 @@
 import argparse
+import sys
 from utils import load_texts
 from data_types import Module
 from connection import OPENPORT, DiagnosticError, EcuConnection
@@ -56,4 +57,5 @@ def main():
         connection.disconnect()
 
 if __name__ == '__main__':
+    sys.stdout.reconfigure(errors='replace') # some texts are Korean, not every console can show that
     main()

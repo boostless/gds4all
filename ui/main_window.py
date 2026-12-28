@@ -2,16 +2,17 @@ import os
 
 from gkbus.device import discover
 from PySide6.QtCore import QSettings, Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QComboBox, QDockWidget, QFormLayout, QInputDialog, QLabel, QMainWindow, QMessageBox, QSizePolicy, QTabWidget, QToolBar,
+    QComboBox, QDockWidget, QFormLayout, QHeaderView, QInputDialog, QLabel, QMainWindow, QMessageBox, QSizePolicy, QTabWidget, QToolBar,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from connection import OPENPORT
 from definitions import load_definition, load_vehicle_list
 from frames import Framing
-from ui import theme
 from recorder import read_recording
+from ui import theme
 from ui.engine import REPLAY, SIMULATOR, Engine
 from ui.pages import (
     ActuationPage, CarTestPage, DtcPage, FunctionsPage, GuidedPage, LivePage, OverviewPage, ScanPage, TrafficPage, pin_warning,
@@ -29,10 +30,16 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle('gds4all {}'.format(__version__))
         self.resize(1360, 840)
+        self.setMinimumSize(1000, 600)
         self.settings = QSettings('OpenGK', 'gds4all')
+        geometry = self.settings.value('geometry')
+        if geometry:
+            self.restoreGeometry(geometry)
         self.engine = Engine()
         self.online = False         # a module is connected
         self.connecting = False
+        self.exclusive = ''         # name of the page whose long job is running
+        self.connected_text = ''
         self.recording = ''         # path of the opened one
         self.vehicles = []
         self.systems = []
@@ -66,11 +73,13 @@ class MainWindow(QMainWindow):
 
         self.engine.busy.connect(lambda text: self.activity.setText(text or 'Ready'))
         self.engine.connected.connect(self._connected)
+        self.engine.exclusive.connect(self._exclusive_changed)
         self.engine.disconnected.connect(self._disconnected)
         self.engine.voltage.connect(lambda v: self.voltage.setText('Battery {:.1f} V'.format(v)))
 
         self.refresh_adapters()
         self._restore_vehicle()
+        self.tree.setFocus()
 
     # building
 
@@ -80,7 +89,7 @@ class MainWindow(QMainWindow):
         self.adapter = QComboBox()
         self.adapter.setMinimumWidth(330)
         self.adapter.currentIndexChanged.connect(lambda: self._update_state())
-        self.refresh_button = button('Refresh', self.refresh_adapters)
+        self.refresh_button = button('Refresh', self.refresh_adapters, tip='Look for adapters again')
         self.connect_button = button('Connect', self.toggle_connection, 'primary')
         self.state = QLabel('Not connected')
         self.simulation = label('SIMULATED DATA', 'simulation')
@@ -91,6 +100,9 @@ class MainWindow(QMainWindow):
         self.simulation_action = bar.addWidget(self.simulation)
         self.simulation_action.setVisible(False)
         bar.addWidget(self.state)
+        about = button('About', self.about)
+        about.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        bar.addWidget(about)
         self.addToolBar(bar)
 
     def _build_sidebar(self) -> None:
@@ -102,25 +114,30 @@ class MainWindow(QMainWindow):
         self.brand.addItems(['Hyundai', 'Kia'])
         self.model.setEditable(True)  # type to search
         self.model.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.model.lineEdit().editingFinished.connect(self._finish_model)
         self.model.completer().setFilterMode(Qt.MatchFlag.MatchContains)
         self.model.completer().setCompletionMode(self.model.completer().CompletionMode.PopupCompletion)
         for text, box in (('Make', self.brand), ('Model', self.model), ('Year', self.year), ('Engine', self.engine_type)):
             box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             form.addRow(text, box)
         self.tree = QTreeWidget(headerHidden=True)
+        self.tree.setColumnCount(2)
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.itemExpanded.connect(self._show_hints)
         self.tree.currentItemChanged.connect(lambda item, _: self._module_selected(item))
         self.tree.itemDoubleClicked.connect(lambda item, _: self._candidates() and not self.online and self.toggle_connection())
-        self.detect_button = button('Detect car', self.detect)
-        self.detect_button.setToolTip('Read the VIN from the engine ECU. Ignition on.')
-        layout.addLayout(row(self.detect_button, button('Enter VIN…', self.enter_vin), None))
+        self.detect_button = button('Detect car', self.detect, tip='Read the VIN from the engine ECU. Switch the ignition on first')
+        layout.addLayout(row(self.detect_button, button('Enter VIN…', self.enter_vin, tip='Find the vehicle by the VIN in its registration'), None))
         layout.addLayout(form)
-        layout.addWidget(label('Select a system to try each ECU it may have, or one ECU below it.', 'secondary'))
+        layout.addWidget(label('Pick a system to try every ECU it may have, or open it and pick one ECU.', 'secondary'))
         layout.addWidget(self.tree, 1)
         self.sidebar = panel
         dock = QDockWidget('Vehicle')
         dock.setFeatures(QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
         dock.setWidget(panel)
-        dock.setMinimumWidth(310)
+        dock.setMinimumWidth(280)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
         self.brand.currentTextChanged.connect(self._load_models)
         self.model.currentIndexChanged.connect(self._load_years)
@@ -174,7 +191,7 @@ class MainWindow(QMainWindow):
         for system in self.systems:
             group = groups.get(system.group)
             if group is None:
-                group = groups[system.group] = QTreeWidgetItem(self.tree, [system.group])
+                group = groups[system.group] = QTreeWidgetItem(self.tree, [system.group_title])
                 group.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 group.setExpanded(True)
             item = QTreeWidgetItem(group, [system.name])
@@ -192,8 +209,35 @@ class MainWindow(QMainWindow):
             self._module_selected(None)
         self.voltage.setText('') if hasattr(self, 'voltage') else None
 
+    def _show_hints(self, item) -> None:
+        """How each ECU is reached. Done when it becomes visible, as it means loading the definitions"""
+        for i in range(item.childCount()):
+            child = item.child(i)
+            codes = child.data(0, ROLE)
+            if child.childCount() or not codes or child.text(1):
+                continue
+            definition = load_definition(codes[0])
+            if definition is None:
+                hint, tip = 'no data', 'GDS lists this ECU, but its definition is missing'
+            else:
+                setup = definition.module.communication_setup
+                tip = setup.unsupported_reason or setup.description
+                hint = 'unsupported' if setup.unsupported_reason else 'CAN' if setup.is_can else 'K-line' if setup.kline_pin in (7, None) \
+                    else 'K-line, pin {}'.format(setup.kline_pin)
+            child.setText(1, hint)
+            child.setForeground(1, QColor(theme.INK_SECONDARY))
+            child.setToolTip(0, tip)
+            child.setToolTip(1, tip)
+
+    def _finish_model(self) -> None:
+        """Typing only searches, what isn't in the list doesn't stay"""
+        index = self.model.findText(self.model.currentText().strip(), Qt.MatchFlag.MatchFixedString)
+        if index >= 0:
+            self.model.setCurrentIndex(index)
+        self.model.setEditText(self.model.itemText(self.model.currentIndex()))
+
     def _vehicle_name(self) -> str:
-        return ' '.join(x.currentText() for x in (self.brand, self.model, self.year, self.engine_type))
+        return ' '.join(x.itemText(x.currentIndex()) for x in (self.brand, self.model, self.year, self.engine_type))
 
     def _select_vehicle(self, match: VehicleMatch) -> None:
         self.brand.setCurrentText(match.brand)
@@ -205,7 +249,7 @@ class MainWindow(QMainWindow):
         """The ECU was reached one way, which rules out the ones that work the other way"""
         item = self.tree.currentItem()
         for i in range(item.childCount() if item else 0):
-            definition = load_definition(item.child(i).text(0))
+            definition = load_definition(item.child(i).data(0, ROLE)[0])
             if definition is not None and definition.module.communication_setup.framing == framing:
                 self.tree.setCurrentItem(item.child(i))
                 return
@@ -285,7 +329,8 @@ class MainWindow(QMainWindow):
     # connection
 
     def refresh_adapters(self) -> None:
-        current = self.adapter.currentData() or self.settings.value('adapter')
+        chosen = self.adapter.currentData()
+        current = chosen or self.settings.value('adapter')
         self.adapter.blockSignals(True)
         self.adapter.clear()
         openport = False
@@ -298,6 +343,8 @@ class MainWindow(QMainWindow):
         self.adapter.addItem('Simulator (no car needed)', SIMULATOR)
         if self.recording:
             self.adapter.addItem('Recording {}'.format(os.path.basename(self.recording)), REPLAY + self.recording)
+        if openport and (chosen is None or chosen == SIMULATOR):
+            current = OPENPORT  # a real cable that is there wins over what was used last
         index = self.adapter.findData(current)
         self.adapter.setCurrentIndex(index if index >= 0 else 0)
         self.adapter.blockSignals(False)
@@ -337,16 +384,20 @@ class MainWindow(QMainWindow):
     def _connect_failed(self, message: str) -> None:
         self.connecting = False
         self._update_state()
-        box = QMessageBox(QMessageBox.Icon.Warning, 'Connecting failed', 'No module answered.', parent=self)
-        box.setInformativeText('Check that the ignition is on and the cable is plugged into both the car and the computer. '
-                               'Another program may be using the adapter.')
+        if getattr(message, 'adapter', False):
+            QMessageBox.warning(self, 'Adapter', message)
+            return
+        box = QMessageBox(QMessageBox.Icon.Warning, 'Connecting failed', 'The car did not answer.', parent=self)
+        box.setInformativeText('Check that the ignition is on and the cable sits firmly in the car. The car may also have a different '
+                               'ECU than the selected one.')
         box.setDetailedText(message)
         box.exec()
 
     def _connected(self, definition, adapter: str) -> None:
         self.connecting, self.online = False, True
         self._show(definition)
-        self.connected_text = 'Connected to {} through {}'.format(definition.code, adapter)
+        self.connected_text = 'Connected to {}'.format(definition.code)
+        self.state.setToolTip('Through {}'.format(adapter))
         self._update_state()
         for page in self.pages.values():
             page.set_online(True)
@@ -354,6 +405,7 @@ class MainWindow(QMainWindow):
     def _disconnected(self, reason: str) -> None:
         self.online = False
         self.voltage.setText('')
+        self.state.setToolTip('')
         for page in self.pages.values():
             page.set_online(False)
         self._update_state()
@@ -369,16 +421,38 @@ class MainWindow(QMainWindow):
         candidates = self._candidates()
         usable = any(not x.module.communication_setup.unsupported_reason for x in candidates)
         self.connect_button.setText('Disconnect' if self.online else 'Connecting…' if self.connecting else 'Connect')
-        self.connect_button.setEnabled(self.online or (usable and not self.connecting))
-        for widget in (self.sidebar, self.adapter, self.refresh_button, self.pages['Vehicle scan'], self.pages['Car test']):
-            widget.setEnabled(not self.online and not self.connecting)
+        self.connect_button.setEnabled(self.online or (usable and not self.connecting and not self.exclusive))
+        idle = not self.online and not self.connecting and not self.exclusive
+        for widget in (self.sidebar, self.adapter, self.refresh_button):
+            widget.setEnabled(idle)
+        for name in ('Vehicle scan', 'Car test'):
+            self.pages[name].setEnabled(idle or self.exclusive == name)
         self.simulation_action.setVisible(replayed or port == SIMULATOR)
-        self.state.setText(self.connected_text if self.online else 'Connecting…' if self.connecting else 'Not connected')
+        self.state.setText(self.connected_text if self.online else 'Connecting…' if self.connecting else self.exclusive or 'Not connected')
         self.state.setStyleSheet('font-weight: 600; color: {}'.format(theme.GOOD if self.online else theme.INK_SECONDARY))
+
+    def _exclusive_changed(self, name: str) -> None:
+        self.exclusive = name
+        self._update_state()
+
+    def about(self) -> None:
+        box = QMessageBox(self)
+        box.setWindowTitle('About gds4all')
+        box.setIconPixmap(self.windowIcon().pixmap(64, 64))
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setText(
+            '<b>gds4all {}</b><br>Diagnostics for Hyundai and Kia vehicles up to 2010<br><br>'
+            '<a href="https://github.com/boostless/gds4all">Website and downloads</a><br>'
+            '<a href="https://opengk.org">OpenGK.org</a>'.format(__version__))
+        box.setInformativeText(
+            'Talks to the car through gkbus by Dante383, with the openport-j2534 driver for the OpenPort 2.0 (both GPL-3.0). The user '
+            'interface uses Qt (LGPL-3.0).\n\nNo warranty. What it switches or clears on a car is your responsibility.')
+        box.exec()
 
     def closeEvent(self, event) -> None:
         for i, box in enumerate((self.brand, self.model, self.year, self.engine_type)):
-            self.settings.setValue('vehicle/{}'.format(i), box.currentText())
+            self.settings.setValue('vehicle/{}'.format(i), box.itemText(box.currentIndex()))
+        self.settings.setValue('geometry', self.saveGeometry())
         if not (self.adapter.currentData() or '').startswith(REPLAY):
             self.settings.setValue('adapter', self.adapter.currentData())
         self.pages['Live data'].stop()

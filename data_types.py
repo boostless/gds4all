@@ -351,6 +351,14 @@ class CommunicationSetup(GdsDataClass):
 		return None
 
 	@property
+	def description (self) -> str:
+		"""The protocol in words"""
+		return {
+			Framing.CAN: 'KWP2000 over CAN (ISO 15765)', Framing.KWP: 'KWP2000 over K-line (ISO 14230)',
+			Framing.ISO9141: 'ISO 9141-2 over K-line', Framing.BCM: 'Bosch BCM protocol over K-line',
+		}.get(self.framing, self.protocol_name)
+
+	@property
 	def kline_pin (self) -> int | None:
 		"""OBD pin of the module's K-line, None if it isn't on K-line or the pin isn't known"""
 		return KLINE_CHANNEL_PINS.get(self.kline_channel) if self.is_kline else None
@@ -502,7 +510,7 @@ class Module(GdsDataClass):
 				start_condition=get_message(_get(node, 'actuationtestcondition'), 'actuationtestcondition'),
 				stop_condition=get_message(_get(node, 'stopcondition'), 'stopcondition'),
 				request_condition=get_message(_get(node, 'requestcondition'), 'requestcondition'),
-				time=get_message(_get(node, 'actuationtesttime'), 'actuationtesttime'),
+				time=_duration(get_message(_get(node, 'actuationtesttime'), 'actuationtesttime')),
 				request_time=_get(node, 'requesttime', cast_to=int),
 				repeat=_get(node, 'requestcondition') == '1',
 				start_requests=requests('starttest'),
@@ -575,6 +583,13 @@ def _find_framing (protocol: Protocol | None, ecu: Element) -> Framing | None:
 	if protocol in (Protocol.BOSCH_BCM, Protocol.ISO_9141) and any(parse_request(x, Framing.BCM) for x in requests):
 		return Framing.BCM
 	return None
+
+def _duration (text: str) -> str:
+	"""GDS mixes plain seconds, '2 Sec' and Korean ones. Empty if there is no limit"""
+	match = re.fullmatch(r'(\d+)\s*(?:Sec|초)?', text)
+	if match is None:
+		return text
+	return '' if match.group(1) == '0' else match.group(1) + ' s'
 
 def _clean_unit (unit: str) -> str:
 	return {"'C": '°C', "'F": '°F', "'": '°', '0': ''}.get(unit, unit)

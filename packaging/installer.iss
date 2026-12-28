@@ -13,6 +13,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+SetupIconFile=ui\assets\icon.ico
 UninstallDisplayIcon={app}\gds4all.exe
 SourceDir=..
 OutputDir=dist

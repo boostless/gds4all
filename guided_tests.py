@@ -41,6 +41,7 @@ class GuidedTest:
     name: str
     text: str
     seconds: int
+    conditions: list[Condition]
     prepare: Callable[[EcuConnection], Prepared]    # may ask the module, raises DiagnosticError if it can't be done
     evaluate: Callable[[Prepared, History], list[str]]
 
@@ -151,7 +152,7 @@ def guided_tests(definition) -> list[GuidedTest]:
         if battery is not None:
             conditions.append(Condition('Battery above 10 V', battery, lambda x: x > 10))
         tests.append(GuidedTest(
-            'Ignition: burn time per cylinder', definition.ignition.text, 30,
+            'Ignition: burn time per cylinder', definition.ignition.text, 30, conditions,
             lambda connection: Prepared(_ignition_nodes(connection, definition.ignition), conditions), _evaluate_ignition))
     front = find_node(module, 'Oxygen Sensor-Bank1/Sensor1', ('V', 'mV'))
     rear = find_node(module, 'Oxygen Sensor-Bank1/Sensor2', ('V', 'mV'))
@@ -162,7 +163,7 @@ def guided_tests(definition) -> list[GuidedTest]:
             'Watches the sensor voltages while the engine idles. The front sensor should keep switching between lean (below '
             '0.45 V) and rich (above). The rear one, behind the catalytic converter, should be much calmer.\n'
             'Let the engine idle, warm, with everything electrical off. Do not touch the throttle.',
-            40, lambda connection: Prepared(sensors, warm), _evaluate_oxygen))
+            40, warm, lambda connection: Prepared(sensors, warm), _evaluate_oxygen))
     target = find_node(module, 'Target Idle Speed', ('RPM',))
     if target is not None:
         actuator = find_node(module, 'Idle Speed Control Actuator', ('%',))
@@ -170,7 +171,7 @@ def guided_tests(definition) -> list[GuidedTest]:
         tests.append(GuidedTest(
             'Idle speed', 'Compares the idle speed with what the ECU aims for, and shows how steady it is.\n'
             'Let the engine idle, warm, with everything electrical off. Do not touch the throttle.',
-            30, lambda connection: Prepared(idle, warm), _evaluate_idle))
+            30, warm, lambda connection: Prepared(idle, warm), _evaluate_idle))
     return tests
 
 

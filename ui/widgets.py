@@ -1,11 +1,43 @@
 """Bits shared by the pages"""
 import csv
+import os
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSettings, QStandardPaths, Qt
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
     QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
+
+from ui import theme
+
+
+class Table(QTableWidget):
+    """Says why it is empty, and keeps its filter when the rows change"""
+
+    def __init__(self, columns: int) -> None:
+        super().__init__(0, columns)
+        self.placeholder = ''
+        self.filter_text = ''
+
+    def set_placeholder(self, text: str) -> None:
+        self.placeholder = text
+        self.viewport().update()
+
+    def apply_filter(self) -> None:
+        text = self.filter_text.lower()
+        for r in range(self.rowCount()):
+            cells = (self.item(r, c) for c in range(self.columnCount()))
+            self.setRowHidden(r, bool(text) and not any(text in x.text().lower() for x in cells if x))
+        self.viewport().update()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if all(self.isRowHidden(r) for r in range(self.rowCount())):
+            painter = QPainter(self.viewport())
+            painter.setPen(QColor(theme.INK_SECONDARY))
+            text = 'Nothing matches the filter' if self.rowCount() else self.placeholder
+            painter.drawText(self.viewport().rect().adjusted(24, 24, -24, -24), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, text)
 
 
 class SortItem(QTableWidgetItem):
@@ -18,11 +50,14 @@ class SortItem(QTableWidgetItem):
             return self.text().lower() < other.text().lower()
 
 
-def make_table(headers: list[str], stretch: int | None = None, multi: bool = False) -> QTableWidget:
-    table = QTableWidget(0, len(headers))
+def make_table(headers: list[str], stretch: int | None = None, multi: bool = False, empty: str = '') -> Table:
+    """:param empty: what to show while there are no rows"""
+    table = Table(len(headers))
+    table.placeholder = empty
     table.setHorizontalHeaderLabels(headers)
     table.verticalHeader().hide()
-    table.verticalHeader().setDefaultSectionSize(26)
+    table.verticalHeader().setDefaultSectionSize(28)
+    table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
     table.setAlternatingRowColors(True)
     table.setShowGrid(False)
     table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -49,6 +84,7 @@ def fill_table(table: QTableWidget, rows: list[list], data: list | None = None) 
         if data is not None:
             table.item(r, 0).setData(Qt.ItemDataRole.UserRole, data[r])
     table.setSortingEnabled(True)
+    table.apply_filter()
 
 
 def fill_plain(table: QTableWidget, rows: list[list]) -> None:
@@ -60,6 +96,7 @@ def fill_plain(table: QTableWidget, rows: list[list]) -> None:
             item = QTableWidgetItem(str(text))
             item.setToolTip(str(text))
             table.setItem(r, c, item)
+    table.apply_filter()
 
 
 def row_data(table: QTableWidget):
@@ -71,18 +108,19 @@ def filter_box(table: QTableWidget, placeholder: str) -> QLineEdit:
     box = QLineEdit()
     box.setPlaceholderText(placeholder)
     box.setClearButtonEnabled(True)
+    box.setMinimumWidth(180)
     box.setMaximumWidth(260)
 
     def apply(text: str) -> None:
-        for row in range(table.rowCount()):
-            cells = (table.item(row, c) for c in range(table.columnCount()))
-            table.setRowHidden(row, not any(text.lower() in x.text().lower() for x in cells if x))
+        table.filter_text = text.strip()
+        table.apply_filter()
     box.textChanged.connect(apply)
     return box
 
 
-def button(text: str, action, kind: str = '') -> QPushButton:
+def button(text: str, action, kind: str = '', tip: str = '') -> QPushButton:
     widget = QPushButton(text)
+    widget.setToolTip(tip)
     widget.setObjectName(kind)
     widget.clicked.connect(lambda: action())
     return widget
@@ -127,7 +165,7 @@ class Page(QWidget):
             widget.setEnabled(online)
 
     def failed(self, message: str) -> None:
-        QMessageBox.warning(self, 'gds4all', message)
+        QMessageBox.warning(self, self.window().tabs.tabText(self.window().tabs.indexOf(self)) if hasattr(self.window(), 'tabs') else 'gds4all', message)
 
     def confirm(self, title: str, text: str, action: str) -> bool:
         box = QMessageBox(QMessageBox.Icon.Warning, title, text, parent=self)
@@ -138,7 +176,13 @@ class Page(QWidget):
         return box.clickedButton() is accept
 
     def save_path(self, name: str, kinds: str) -> str:
-        return QFileDialog.getSaveFileName(self, 'Save', name, kinds)[0]
+        """Ask where to save, starting in the folder used last"""
+        settings = QSettings('OpenGK', 'gds4all')
+        folder = settings.value('folder') or QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+        path = QFileDialog.getSaveFileName(self, 'Save', os.path.join(folder, name), kinds)[0]
+        if path:
+            settings.setValue('folder', os.path.dirname(path))
+        return path
 
     def export_table(self, table: QTableWidget, name: str) -> None:
         path = self.save_path(name, 'CSV (*.csv)')
@@ -150,6 +194,8 @@ class Page(QWidget):
                 writer = csv.writer(f)
                 writer.writerow([table.horizontalHeaderItem(c).text() for c in columns])
                 for r in range(table.rowCount()):
+                    if table.isRowHidden(r):
+                        continue
                     writer.writerow([table.item(r, c).text() if table.item(r, c) else '' for c in columns])
         except OSError as e:
             self.failed('Saving failed: {}'.format(e))

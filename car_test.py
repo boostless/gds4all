@@ -54,7 +54,7 @@ def run_car_test(
         for definition in definitions:
             if cancelled():
                 return False
-            name = '{} / {} ({})'.format(system.group, system.name, definition.code)
+            name = '{} ({})'.format(system.title, definition.code)
             connection = connect(definition.module)
             try:
                 connection.connect()

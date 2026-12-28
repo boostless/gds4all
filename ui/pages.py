@@ -3,7 +3,7 @@ import html
 import time
 from datetime import datetime
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QLineEdit, QPlainTextEdit, QSplitter, QTableWidgetItem,
@@ -22,6 +22,8 @@ from ui.plot import PlotStack
 from ui.widgets import Page, SortItem, button, fill_plain, fill_table, filter_box, label, make_table, row, row_data
 
 MAX_PLOTS = 4
+#: GDS' own versions of what is on the Guided tests page
+HAS_GUIDED_TEST = ('Ignition Test', 'Front Oxygen', 'Idle RPM')
 
 
 def pin_warning(setup) -> str:
@@ -54,6 +56,12 @@ def split_systems(systems: list, other_pins: bool) -> tuple[list, list]:
     return jobs, skipped
 
 
+def _other_pins_box() -> QCheckBox:
+    box = QCheckBox('Include other K-line pins')
+    box.setToolTip('Also try modules that are not on OBD pin 7, like ABS (8) and airbag (12). They need an adapter lead')
+    return box
+
+
 def status_text(dtc) -> str:
     return ', '.join(decode_kwp_dtc_status(dtc.status)) if dtc.status is not None else 'Reported'
 
@@ -71,7 +79,7 @@ class OverviewPage(Page):
             self.values[name] = label('–')
             self.values[name].setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             self.form.addRow(label(name, 'secondary'), self.values[name])
-        self.table = make_table(['Identification', 'Value'], 1)
+        self.table = make_table(['Identification', 'Value'], 1, empty='Connect to read what the module says about itself')
         self.table.setColumnWidth(0, 240)
         read = button('Read identification', self.read)
         self.controls = [read]
@@ -87,9 +95,9 @@ class OverviewPage(Page):
         if definition is None:
             return
         module, setup = definition.module, definition.module.communication_setup
-        self.title.setText('Module {}'.format(definition.code))
+        self.title.setText('{} {}'.format('ECU', definition.code))
         self.values['Definition'].setText(module.system_id or '–')
-        self.values['Protocol'].setText(setup.protocol_name)
+        self.values['Protocol'].setText(setup.description)
         ids = [x for x in (setup.tx_id, setup.rx_id) if x is not None]
         self.values['Addresses'].setText(
             '–' if len(ids) < 2 or setup.framing == Framing.BCM
@@ -124,9 +132,10 @@ class DtcPage(Page):
     def __init__(self, engine) -> None:
         super().__init__(engine)
         self.table = make_table(['Code', 'Description', 'Status', 'Status byte'], 1)
+        self.read_at = ''
         self.table.setColumnWidth(0, 90)
         self.table.setColumnWidth(2, 170)
-        self.summary = label('Connect and read the trouble codes', 'secondary')
+        self.summary = label('', 'secondary')
         self.known = QCheckBox('Show every code this module can report')
         self.known.toggled.connect(self.refresh)
         read, self.clear_button = button('Read codes', self.read, 'primary'), button('Clear codes…', self.clear, 'danger')
@@ -156,14 +165,17 @@ class DtcPage(Page):
             color = theme.CRITICAL if 'Present' in item.text() else theme.WARNING
             item.setForeground(QColor(color))
         if self.dtcs is None:
-            self.summary.setText('Not read yet')
-        elif not self.dtcs:
-            self.summary.setText('No trouble codes stored, read at {:%H:%M:%S}'.format(datetime.now()))
+            readable = self.definition is None or self.definition.module.dtc_readout is not None
+            self.table.set_placeholder('Not read yet. Connect and press "Read codes".' if readable else 'This module has no trouble codes to read.')
+            self.summary.setText('')
         else:
-            self.summary.setText('{} trouble code(s), read at {:%H:%M:%S}'.format(len(self.dtcs), datetime.now()))
+            self.table.set_placeholder('No trouble codes stored')
+            count = len(self.dtcs)
+            self.summary.setText('{}, read at {}'.format(
+                'No trouble codes' if not count else '1 trouble code' if count == 1 else '{} trouble codes'.format(count), self.read_at))
 
     def _show(self, dtcs) -> None:
-        self.dtcs = dtcs
+        self.dtcs, self.read_at = dtcs, '{:%H:%M:%S}'.format(datetime.now())
         self.known.setChecked(False)
         self.refresh()
 
@@ -187,10 +199,11 @@ class LivePage(Page):
     def __init__(self, engine) -> None:
         super().__init__(engine)
         self.table = make_table(['Plot', 'Value', 'Current', 'Unit', 'Min', 'Max'], self.NAME, multi=True)
-        for column, width in ((self.PLOT, 44), (self.VALUE, 86), (self.UNIT, 56), (self.LOW, 70), (self.HIGH, 70)):
+        self.table.placeholder = 'This module has no live values'
+        for column, width in ((self.PLOT, 42), (self.VALUE, 78), (self.UNIT, 54), (self.LOW, 64), (self.HIGH, 64)):
             self.table.setColumnWidth(column, width)
         self.table.itemChanged.connect(self._item_changed)
-        self.plots = PlotStack()
+        self.plots = PlotStack('Tick "Plot" on up to four values to chart them')
         self.nodes, self.ranges = [], {}
         self.running = False
         self.log_file = self.log_writer = None
@@ -207,8 +220,9 @@ class LivePage(Page):
         splitter = QSplitter()
         splitter.addWidget(self.table)
         splitter.addWidget(self.plots)
-        splitter.setSizes([560, 480])
-        splitter.setChildrenCollapsible(False)
+        splitter.setSizes([640, 400])
+        splitter.setCollapsible(0, False)  # the plots can be dragged away
+        splitter.setStretchFactor(0, 1)
         self.body.addWidget(splitter, 1)
         self.body.addWidget(self.rate)
         engine.readings.connect(self.update_readings)
@@ -278,6 +292,7 @@ class LivePage(Page):
             self.stop()
             return
         self.running, self.last = True, 0.0
+        self.plots.clear()  # no line across the time it was stopped
         self.start_button.setText('Stop')
         self.rate.setText('Waiting for data')
         self._apply()
@@ -365,13 +380,13 @@ class GuidedPage(Page):
         self.state = label('', 'secondary')
         self.text = QPlainTextEdit(readOnly=True)
         self.conditions = make_table(['Condition', 'State'], 0)
-        self.values = make_table(['Measured', 'Current', 'Average'], 0)
+        self.values = make_table(['Measured', 'Current', 'Average'], 0, empty='Shown while the test runs')
         for table in (self.conditions, self.values):
             table.setSortingEnabled(False)
             table.horizontalHeader().setSortIndicatorShown(False)
-            table.setMaximumHeight(170)
+            table.setMaximumHeight(150)
         self.conditions.setColumnWidth(1, 90)
-        self.plots = PlotStack()
+        self.plots = PlotStack('The measurement is charted here while the test runs')
         self.save_button = button('Save result…', self.save)
         self.save_button.setEnabled(False)
         left = QWidget()
@@ -406,6 +421,8 @@ class GuidedPage(Page):
         if not online:
             self.stop()
         self.start_button.setEnabled(online and bool(self.tests))
+        if self.tests and self.state.text() in ('Connect to run it', 'Ready'):
+            self.state.setText('Ready' if online else 'Connect to run it')
 
     def _test(self) -> GuidedTest | None:
         index = self.choice.currentIndex()
@@ -418,9 +435,11 @@ class GuidedPage(Page):
         self.save_button.setEnabled(False)
         self.conditions.setRowCount(0)
         self.values.setRowCount(0)
+        if test is not None:
+            fill_plain(self.conditions, [[x.text, '–'] for x in test.conditions])
         self.plots.set_nodes([])
         self.text.setPlainText(test.text if test else 'There are no guided tests for this module. Select an engine.')
-        self.state.setText('')
+        self.state.setText('Connect to run it' if test and not self.online else 'Ready' if test else '')
 
     def toggle(self) -> None:
         if self.run is not None:
@@ -533,8 +552,9 @@ class ActuationPage(Page):
         tests = [x for x in tests if x.runnable] or (bcm_tests(definition.module) if definition else [])
         self._show_lock()
         fill_table(self.table, [
-            [x.name, x.start_condition or '–', x.time if x.time not in ('', '0') else 'Until stopped',
+            [x.name, x.start_condition or '–', x.time or 'Until stopped',
              ', '.join(n.request.pdu.hex(' ').upper() for n in x.start_requests)] for x in tests], tests)
+        self.table.set_placeholder('GDS has no tests for this module, or none that can be stopped again safely')
 
     def _is_bcm(self) -> bool:
         return self.definition is not None and self.definition.module.communication_setup.framing == Framing.BCM
@@ -596,7 +616,11 @@ class FunctionsPage(Page):
     def show_definition(self, definition) -> None:
         super().show_definition(definition)
         functions = definition.functions if definition else []
-        fill_table(self.table, [[x.name, x.blocked_reason or 'Can be run'] for x in functions], functions)
+        guided = bool(definition and guided_tests(definition))
+        fill_table(self.table, [
+            [x.name, 'Shown only: see the Guided tests tab' if guided and x.name.startswith(HAS_GUIDED_TEST) and x.blocked_reason
+             else x.blocked_reason or 'Can be run'] for x in functions], functions)
+        self.table.set_placeholder('GDS has no special functions for this module')
         self.end()
 
     def set_online(self, online: bool) -> None:
@@ -659,13 +683,13 @@ class FunctionsPage(Page):
 class ScanPage(Page):
     def __init__(self, engine) -> None:
         super().__init__(engine)
-        self.table = make_table(['System', 'Module', 'Result', 'Codes', 'Trouble codes'], 4)
-        for column, width in ((0, 260), (1, 80), (2, 280), (3, 60)):
+        self.table = make_table(['System', 'ECU', 'Result', 'Codes', 'Trouble codes'], 4, empty='Press "Scan vehicle" to check every module of the selected vehicle')
+        for column, width in ((0, 220), (1, 62), (2, 205), (3, 58)):
             self.table.setColumnWidth(column, width)
         self.results: list[dict] = []
         self.get_job = None         # set by the main window: () -> (vehicle name, port, [(System, [Definition])])
         self.vehicle = ''
-        self.other_pins = QCheckBox('Include modules on other K-line pins (needs an adapter lead)')
+        self.other_pins = _other_pins_box()
         self.scan_button = button('Scan vehicle', self.scan, 'primary')
         self.cancel_button = button('Cancel', engine.cancel.set)
         self.cancel_button.setEnabled(False)
@@ -707,8 +731,8 @@ class ScanPage(Page):
         definition, dtcs = result['definition'], result['dtcs']
         state = result['problem'] or 'OK'
         if definition is None and state.startswith('No response'):
-            state = 'Not responding'
-        return ['{} / {}'.format(result['system'].group, result['system'].name), definition.code if definition else '–', state,
+            state = 'No response'
+        return [result['system'].title, definition.code if definition else '–', state,
                 '' if dtcs is None else str(len(dtcs)), ', '.join(x.header for x in dtcs or [])]
 
     def report(self) -> None:
@@ -730,7 +754,7 @@ class ScanPage(Page):
                  '<h1>Vehicle report</h1><p>{}<br>{:%Y-%m-%d %H:%M}</p>'.format(e(self.vehicle), datetime.now())]
         for result in self.results:
             name, code, state, _, _ = self.describe(result)
-            parts.append('<h2>{}</h2><p>Module {}: {}</p>'.format(e(name), e(code), e(state)))
+            parts.append('<h2>{}</h2><p>ECU {}: {}</p>'.format(e(name), e(code), e(state)))
             rows = ''.join('<tr><td>{}</td><td>{}</td></tr>'.format(e(k), e(v)) for k, v in result['information'])
             if rows:
                 parts.append('<table>{}</table>'.format(rows))
@@ -750,7 +774,7 @@ class CarTestPage(Page):
         self.open_recording = None  # set by the main window: (path) -> None
         self.path = ''
         self.steps: list[list[str]] = []
-        self.table = make_table(['Step', 'Result'], 1)
+        self.table = make_table(['Step', 'Result'], 1, empty='Results appear here')
         self.table.setColumnWidth(0, 300)
         self.table.setWordWrap(True)
         self.seconds = QDoubleSpinBox()
@@ -758,7 +782,7 @@ class CarTestPage(Page):
         self.seconds.setValue(20)
         self.seconds.setDecimals(0)
         self.seconds.setSuffix(' s')
-        self.other_pins = QCheckBox('Include modules on other K-line pins (needs an adapter lead)')
+        self.other_pins = _other_pins_box()
         self.start_button = button('Start car test…', self.start, 'primary')
         self.cancel_button = button('Cancel', engine.cancel.set)
         self.cancel_button.setEnabled(False)
@@ -784,7 +808,7 @@ class CarTestPage(Page):
         self._running(True)
         self.engine.car_test(jobs, port, path, vehicle, self.seconds.value(), self.add, self._done, self._car_test_failed)
         for system, reason in skipped:
-            self.add(('{} / {}'.format(system.group, system.name), reason))
+            self.add((system.title, reason))
 
     def add(self, step: tuple[str, str]) -> None:
         self.steps.append(list(step))
@@ -809,7 +833,7 @@ class CarTestPage(Page):
         self.failed(message)
 
     def open(self) -> None:
-        path = QFileDialog.getOpenFileName(self, 'Open a recording', '', 'Recording (*.jsonl)')[0]
+        path = QFileDialog.getOpenFileName(self, 'Open a recording', QSettings('OpenGK', 'gds4all').value('folder') or '', 'Recording (*.jsonl)')[0]
         if path:
             self.open_recording(path)
 
@@ -819,6 +843,7 @@ class TrafficPage(Page):
         super().__init__(engine)
         self.log = QPlainTextEdit(readOnly=True)
         self.log.setObjectName('log')
+        self.log.setPlaceholderText('Everything sent to and received from the car is listed here')
         self.log.setMaximumBlockCount(5000)
         self.paused = QCheckBox('Pause')
         self.entry = QLineEdit(placeholderText='Request without header and checksum, e.g. 1A 8E')

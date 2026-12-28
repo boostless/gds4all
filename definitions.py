@@ -11,11 +11,30 @@ from special_functions import SpecialFunction, load_special_functions
 from utils import definition_path
 
 
+GROUP_TITLES = {
+    'ENGINE': 'Engine', 'AT': 'Automatic transmission', 'ESP': 'ABS / ESP', 'ABS': 'ABS', 'ABSESP': 'ABS / ESP',
+    'TCS': 'Traction control', 'AIRBAG': 'Airbag', 'BCM': 'Body control', 'AHLS': 'Headlight levelling', 'IMMO': 'Immobilizer',
+    'CODE': 'Remote key', 'EPS': 'Power steering', 'ECS': 'Suspension', 'CRUISE': 'Cruise control', 'AIRCON': 'Air conditioning',
+    'TPMS': 'Tyre pressure', '4WD': 'Four-wheel drive', 'ETACS': 'Body electronics', 'PIC': 'Smart key', 'PTG': 'Power tailgate',
+}
+
+
 @dataclass
 class System:
     group: str              # ENGINE, ESP, ...
     name: str               # Unleaded EOBD, ABS/ESP, ...
     ecu_codes: list[str]    # one of these is fitted
+
+    @property
+    def group_title(self) -> str:
+        return GROUP_TITLES.get(self.group, self.group)
+
+    @property
+    def title(self) -> str:
+        """Both names, unless they say the same"""
+        if self.name.lower().replace(' ', '') in (self.group_title.lower().replace(' ', ''), self.group.lower()):
+            return self.group_title
+        return '{} / {}'.format(self.group_title, self.name)
 
 
 @dataclass

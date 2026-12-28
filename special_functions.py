@@ -55,24 +55,26 @@ class SpecialFunction:
     def blocked_reason(self) -> str | None:
         """Why this can't be run, None if it can"""
         if BLOCKED.search(self.name + ' ' + self.description):
-            return 'Immobilizer, key and coding procedures are not run by this tool'
+            return 'Shown only: immobilizer, key and coding procedures are never run'
         if not any(x.requests for x in self.steps.values()):
-            return 'Nothing to send in this procedure'
+            return 'Shown only: it sends nothing by itself'
         for step in self.steps.values():
             if step.problem:
-                return 'Step {}: {}'.format(step.number, step.problem)
+                return 'Shown only: step {} {}'.format(step.number, step.problem)
         for step in self.steps.values():
             for jump in [x for _, x in step.buttons] + [b.jump for r in step.requests for b in r.branches]:
                 if jump != EXIT_STEP and jump not in self.steps:
-                    return 'Step {} leads to a step that does not exist'.format(step.number)
+                    return 'Shown only: step {} leads to a step that does not exist'.format(step.number)
         return None
 
 
 def load_special_functions(ecu: Element, framing: Framing | None) -> list[SpecialFunction]:
     functions = []
     for node in ecu.findall('addfunction'):
-        name = get_message(node.get('fuctionindex'), 'index').strip(' :')
-        description = get_message(node.get('fuctiondesc'), 'fuctiondesc').strip()
+        name = get_message(node.get('fuctionindex'), 'index').strip()
+        description = get_message(node.get('fuctiondesc'), 'fuctiondesc').replace('_', ' ').strip()
+        if name.endswith(':') and description:
+            name = description  # the index is a label for something else, e.g. "DEVICE NUMBER :"
         steps = {x.number: x for x in (_parse_step(s, framing) for s in node.findall('step'))}
         functions.append(SpecialFunction(
             name or description or 'Unnamed function', description, steps, min(steps, default=1)))
@@ -95,29 +97,29 @@ def _parse_step(element: Element, framing: Framing | None) -> Step:
                 continue
             node = RequestNode.from_xml(_request_element(payload, item), framing)
             if node.request is None or node.request.service not in SAFE_SERVICES:
-                problem = 'the request {} is not supported'.format(payload)
+                problem = 'needs a value that GDS works out itself'
                 continue
             responses = item.findall('response')
             if len(responses) != 1:
-                problem = 'more than one kind of response'
+                problem = 'needs live monitoring'
                 continue
             branches = []
             for code in responses[0].findall('comcode'):
                 jump = _get(code, 'jumpstep', 0, int)
                 if code.get('compare') not in ('1', '2') or not jump:
-                    problem = 'monitors values instead of having an outcome'
+                    problem = 'needs live monitoring'
                     continue
                 try:
                     branches.append(Branch(bytes.fromhex(code.get('code')), code.get('compare') == '1', jump))
                 except ValueError:
-                    problem = 'the expected response is not usable'
+                    problem = 'has an unclear outcome'
             requests.append(StepRequest(
                 node, _get(responses[0], 'startposition', 0, int), _get(responses[0], 'datasize', 0, int), branches))
     buttons = [
         (x.get('filename', '').rsplit('.', 1)[0].replace('_', ' ').capitalize(), _get(x, 'jumpstep', 0, int))
         for x in element.findall('keystring') if x.get('type') not in ('0', '', None)]
     if len(requests) > 1:
-        problem = problem or 'more than one request in a step'
+        problem = problem or 'sends several requests at once'
     if not requests and not buttons:
         problem = problem or 'has no way to continue'
     return Step(

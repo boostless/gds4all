@@ -1,5 +1,5 @@
 import xml.etree.ElementTree as ET
-import os, shutil, textwrap, argparse
+import os, shutil, sys, textwrap, argparse
 from data_types import Module
 from dtc import describe_dtc
 from utils import _get, get_from_collection, get_message, load_collections, load_messages
@@ -195,6 +195,7 @@ def main(args):
 		print('[!] Be advised: more than 1 ECU definition was processed and displayed')
 
 if __name__ == '__main__':
+	sys.stdout.reconfigure(errors='replace') # some texts are Korean, not every console can show that
 	args = load_arguments()
 	if args.interactive_select:
 		print(f'Setting prefilled selects to: {args.interactive_select}')

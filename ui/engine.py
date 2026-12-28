@@ -28,6 +28,29 @@ VOLTAGE_INTERVAL = 5.0
 LOST_AFTER = 3          # failed exchanges in a row
 
 
+class Failure(str):
+    """What went wrong, in words"""
+    adapter: bool   # it was the adapter, not the car
+
+    def __new__(cls, text: str, adapter: bool) -> 'Failure':
+        failure = super().__new__(cls, text)
+        failure.adapter = adapter
+        return failure
+
+
+class AdapterError(DiagnosticError):
+    """The cable, not the car"""
+
+
+def _adapter_problem(error: GkbusException) -> str:
+    text = str(error)
+    if 'NOT_CONNECTED' in text:
+        return 'The adapter was not found. Plug it into the computer and press Refresh.\n\n{}'.format(text)
+    if 'IN_USE' in text:
+        return 'Another program is using the adapter. Close it and try again.\n\n{}'.format(text)
+    return 'The adapter could not be opened.\n\n{}'.format(text)
+
+
 class Engine(QObject):
     connected = Signal(object, str)        # Definition, adapter description
     disconnected = Signal(str)             # reason, empty if asked for
@@ -36,6 +59,7 @@ class Engine(QObject):
     readings = Signal(float, object)       # time, {id(node): Reading | None}
     voltage = Signal(float)
     actuation = Signal(object, str)        # test or None, a remark or why it ended
+    exclusive = Signal(str)                # name of a long job nothing else may run beside, empty when it is over
     _deliver = Signal(object, object)
 
     def __init__(self) -> None:
@@ -66,6 +90,16 @@ class Engine(QObject):
     ) -> None:
         """Run `work` on the bus thread, then `done(result)` or `failed(message)` on the UI thread"""
         self._jobs.put((label, work, done, failed))
+
+    def _submit_exclusive(self, name: str, work: Callable[[], Any], done, failed) -> None:
+        def finish(callback):
+            def run(value) -> None:
+                self.exclusive.emit('')
+                callback(value)
+            return run
+        self.cancel.clear()
+        self.exclusive.emit(name)
+        self.submit(name, work, finish(done), finish(failed))
 
     def connect_module(self, candidates: list, port: str, done, failed) -> None:
         """Connect to the first of the definitions that answers"""
@@ -100,15 +134,13 @@ class Engine(QObject):
         self.submit('Stopping the test', lambda: self._stop_test('Stopped'))
 
     def scan(self, systems: list, port: str, progress: Callable[[Any], None], done, failed) -> None:
-        self.cancel.clear()
-        self.submit('Scanning the vehicle', lambda: self._scan(systems, port, progress), done, failed)
+        self._submit_exclusive('Vehicle scan', lambda: self._scan(systems, port, progress), done, failed)
 
     def identify(self, port: str, done, failed) -> None:
         self.submit('Looking for the car', lambda: self._identify(port), done, failed)
 
     def car_test(self, systems: list, port: str, path: str, vehicle: str, seconds: float, progress, done, failed) -> None:
-        self.cancel.clear()
-        self.submit('Testing the car', lambda: self._car_test(systems, port, path, vehicle, seconds, progress), done, failed)
+        self._submit_exclusive('Car test', lambda: self._car_test(systems, port, path, vehicle, seconds, progress), done, failed)
 
     def shutdown(self) -> None:
         self.cancel.set()
@@ -139,8 +171,9 @@ class Engine(QObject):
         except Exception as e:
             if not isinstance(e, (DiagnosticError, GkbusException)):
                 logger.exception('%s failed', label)
+                e = RuntimeError('Unexpected error, please report it: {}: {}'.format(type(e).__name__, e))
             if failed is not None:
-                self._deliver.emit(failed, str(e) or type(e).__name__)
+                self._deliver.emit(failed, Failure(str(e) or type(e).__name__, isinstance(e, AdapterError)))
         else:
             if done is not None:
                 self._deliver.emit(done, result)
@@ -195,8 +228,14 @@ class Engine(QObject):
             except (OSError, ValueError) as e:
                 raise DiagnosticError('Opening the recording failed: {}'.format(e)) from e
         else:
-            device = SimulatedDevice() if port == SIMULATOR else find_device(port)
-        device.open()
+            try:
+                device = SimulatedDevice() if port == SIMULATOR else find_device(port)
+            except GkbusException as e:
+                raise AdapterError(_adapter_problem(e)) from e
+        try:
+            device.open()
+        except GkbusException as e:
+            raise AdapterError(_adapter_problem(e)) from e
         self._device, self._port = device, port
 
     def _close_device(self) -> None:
@@ -324,7 +363,7 @@ class Engine(QObject):
         try:
             try:
                 self._open_device(port)
-            except GkbusException as e:
+            except AdapterError as e:
                 self._recorder.step('Adapter', 'Failed: {}'.format(e))
                 raise
             return run_car_test(self._device, self._read_only_connection, systems, self._recorder, seconds, report, self.cancel.is_set)
@@ -341,8 +380,11 @@ class Engine(QObject):
             for system, definitions in systems:
                 if self.cancel.is_set():
                     return False
-                self.busy.emit('Scanning {} / {}'.format(system.group, system.name))
-                self._deliver.emit(progress, self._scan_system(system, definitions))
+                self.busy.emit('Scanning {}'.format(system.title))
+                result = self._scan_system(system, definitions)
+                if self.cancel.is_set() and result['definition'] is None:
+                    return False  # it was not given its chance
+                self._deliver.emit(progress, result)
             return True
         finally:
             self._close_device()
