@@ -382,10 +382,13 @@ class Engine(QObject):
             except AdapterError as e:
                 self._recorder.step('Adapter', 'Failed: {}'.format(e))
                 raise
-            return run_car_test(self._device, self._read_only_connection, systems, self._recorder, seconds, report, self.cancel.is_set, starting)
-        except Aborted:
-            self._recorder.step('Aborted', 'by the user')
-            return False
+            try:
+                complete = run_car_test(self._device, self._read_only_connection, systems, self._recorder, seconds, report, self.cancel.is_set, starting)
+            except Aborted:
+                complete = False
+            if not complete:  # noticed between two modules or in the middle of one
+                self._recorder.step('Aborted', 'by the user')
+            return complete
         finally:
             recorder, self._recorder = self._recorder, None
             recorder.finish()

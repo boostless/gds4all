@@ -217,6 +217,15 @@ def test_car_test_can_be_aborted(window, tmp_path, monkeypatch):
     assert page.state.text().startswith('Aborted') and '"Aborted"' in path.read_text(encoding='utf8')
 
 
+def test_abort_between_modules_is_recorded(window, tmp_path, monkeypatch):
+    page, path = window.pages['Car test'], tmp_path / 'car.jsonl'
+    monkeypatch.setattr(page, 'save_path', lambda *x: str(path))
+    monkeypatch.setattr('ui.engine.run_car_test', lambda *x: False)
+    page.start()
+    wait(lambda: page.start_button.isEnabled())
+    assert page.state.text().startswith('Aborted') and path.read_text(encoding='utf8').count('"Aborted"') == 1
+
+
 def test_filter_survives_new_rows(window):
     connect(window, 'EHSC')
     page = window.pages['Trouble codes']
