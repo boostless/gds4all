@@ -15,6 +15,7 @@ INK_SECONDARY = '#5c6370'
 GRID = '#e7e7e7'
 AXIS = '#c2c2c2'
 SERIES = '#257de0'
+ACCENT = '#1b64be'
 GOOD, WARNING, CRITICAL = '#006c10', '#8a5a00', '#b3261e'
 
 def apply(app) -> None:
@@ -87,6 +88,11 @@ QTreeView::item:selected, QTableView::item:selected { background: #dbe8f8; color
 QHeaderView::section { background: #f3f4f6; border: 0; border-right: 1px solid #e2e5e9; border-bottom: 1px solid #d5d8dd; padding: 5px 8px; color: #5c6370; }
 QPlainTextEdit#log { font-family: Consolas, "DejaVu Sans Mono", monospace; }
 QLabel#heading { font-size: 12pt; font-weight: 600; }
+QFrame#activity { background: #eef4fc; border: 0; border-bottom: 1px solid #c5d8f0; }
+QLabel#jobtitle { font-weight: 600; }
+QLabel#jobcount { color: #5c6370; }
+QProgressBar { background: #d5e2f3; border: 0; border-radius: 3px; }
+QProgressBar::chunk { background: #1b64be; border-radius: 3px; }
 QLabel#secondary { color: #5c6370; }
 QLabel#error { background: #fbefee; border: 1px solid #d49a96; border-radius: 3px; padding: 8px 10px; }
 QLabel#warning { background: #fff6e0; border: 1px solid #ecd39a; border-radius: 3px; padding: 8px 10px; }

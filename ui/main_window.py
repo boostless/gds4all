@@ -17,7 +17,7 @@ from ui.engine import REPLAY, SIMULATOR, Engine
 from ui.pages import (
     ActuationPage, CarTestPage, DtcPage, FunctionsPage, GuidedPage, LivePage, OverviewPage, ScanPage, TrafficPage, pin_warning,
 )
-from ui.widgets import button, label, row
+from ui.widgets import ActivityBar, Spinner, button, label, row
 from vehicle_id import Identification, VehicleMatch, clean_vin, decode_vin, list_vehicles
 from version import __version__
 
@@ -64,14 +64,25 @@ class MainWindow(QMainWindow):
         for name, page in self.pages.items():
             self.tabs.addTab(page, name)
             page.set_online(False)
-        self.setCentralWidget(self.tabs)
+        self.job = ActivityBar(self.engine.cancel.set)
+        center = QWidget()
+        layout = QVBoxLayout(center)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.job)
+        layout.addWidget(self.tabs, 1)
+        self.setCentralWidget(center)
 
         self.activity = QLabel('Ready')
         self.voltage = QLabel('')
+        self.spinner = Spinner(16)
+        self.spinner.hide()
+        self.statusBar().addWidget(self.spinner)
         self.statusBar().addWidget(self.activity, 1)
         self.statusBar().addPermanentWidget(self.voltage)
 
-        self.engine.busy.connect(lambda text: self.activity.setText(text or 'Ready'))
+        self.engine.busy.connect(self._busy_changed)
+        self.engine.progress.connect(self.job.set_progress)
         self.engine.connected.connect(self._connected)
         self.engine.exclusive.connect(self._exclusive_changed)
         self.engine.disconnected.connect(self._disconnected)
@@ -256,6 +267,7 @@ class MainWindow(QMainWindow):
 
     def detect(self) -> None:
         self.connecting = True
+        self.job.start('Detecting the car')
         self._update_state()
         self.engine.identify(self.adapter.currentData(), self._detected, self._connect_failed)
 
@@ -378,12 +390,15 @@ class MainWindow(QMainWindow):
                     self, 'Wiring', '\n\n'.join(warnings) + '\n\nConnect anyway?') != QMessageBox.StandardButton.Yes:
                 return
         self.connecting = True
+        self.job.start('Connecting')
         self._update_state()
         self.engine.connect_module(candidates, port, lambda _: None, self._connect_failed)
 
     def _connect_failed(self, message: str) -> None:
         self.connecting = False
         self._update_state()
+        if getattr(message, 'aborted', False):
+            return
         if getattr(message, 'adapter', False):
             QMessageBox.warning(self, 'Adapter', message)
             return
@@ -420,6 +435,8 @@ class MainWindow(QMainWindow):
         self.simulation.setText('RECORDED DATA' if replayed else 'SIMULATED DATA')
         candidates = self._candidates()
         usable = any(not x.module.communication_setup.unsupported_reason for x in candidates)
+        if self.job.running and not self.connecting and not self.exclusive:
+            self.job.finish()
         self.connect_button.setText('Disconnect' if self.online else 'Connecting…' if self.connecting else 'Connect')
         self.connect_button.setEnabled(self.online or (usable and not self.connecting and not self.exclusive))
         idle = not self.online and not self.connecting and not self.exclusive
@@ -433,7 +450,14 @@ class MainWindow(QMainWindow):
 
     def _exclusive_changed(self, name: str) -> None:
         self.exclusive = name
+        if name:
+            self.job.start(name)
         self._update_state()
+
+    def _busy_changed(self, text: str) -> None:
+        self.activity.setText(text or 'Ready')
+        self.spinner.setVisible(bool(text))
+        self.job.set_step(text)
 
     def about(self) -> None:
         box = QMessageBox(self)

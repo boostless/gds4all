@@ -758,14 +758,14 @@ class ScanPage(Page):
         self.vehicle = ''
         self.other_pins = _other_pins_box()
         self.scan_button = button('Scan vehicle', self.scan, 'primary')
-        self.cancel_button = button('Cancel', engine.cancel.set)
-        self.cancel_button.setEnabled(False)
+        self.state = label('', 'secondary')
         self.report_button = button('Save report…', self.report)
         self.report_button.setEnabled(False)
-        self.body.addLayout(row(self.scan_button, self.cancel_button, self.other_pins, None, self.report_button))
+        self.body.addLayout(row(self.scan_button, self.other_pins, None, self.report_button))
         self.body.addWidget(label('Reads identification and trouble codes of every module of the selected vehicle. Nothing is '
                                   'changed. Modules the car does not have show up as not responding.', 'secondary'))
         self.body.addWidget(self.table, 1)
+        self.body.addWidget(self.state)
 
     def scan(self) -> None:
         self.vehicle, port, systems = self.get_job()
@@ -778,7 +778,11 @@ class ScanPage(Page):
         for system, reason in skipped:
             self.add({'system': system, 'definition': None, 'dtcs': None, 'information': [], 'problem': reason})
         self._running(True)
-        self.engine.scan(jobs, port, self.add, lambda complete: self._running(False), self._scan_failed)
+        self.engine.scan(jobs, port, self.add, self._done, self._scan_failed)
+
+    def _done(self, complete: bool) -> None:
+        self._running(False)
+        self.state.setText('Finished' if complete else 'Aborted. The systems that are not listed were not checked.')
 
     def _scan_failed(self, message: str) -> None:
         self._running(False)
@@ -786,7 +790,8 @@ class ScanPage(Page):
 
     def _running(self, running: bool) -> None:
         self.scan_button.setEnabled(not running)
-        self.cancel_button.setEnabled(running)
+        self.other_pins.setEnabled(not running)
+        self.state.setText('')
         self.report_button.setEnabled(not running and bool(self.results))
 
     def add(self, result: dict) -> None:
@@ -851,11 +856,9 @@ class CarTestPage(Page):
         self.seconds.setSuffix(' s')
         self.other_pins = _other_pins_box()
         self.start_button = button('Start car test…', self.start, 'primary')
-        self.cancel_button = button('Cancel', engine.cancel.set)
-        self.cancel_button.setEnabled(False)
         self.open_button = button('Open a recording…', self.open)
         self.state = label('', 'secondary')
-        self.body.addLayout(row(self.start_button, self.cancel_button, label('Engine live data for'), self.seconds, self.other_pins,
+        self.body.addLayout(row(self.start_button, label('Engine live data for'), self.seconds, self.other_pins,
                                 None, self.open_button))
         self.body.addWidget(label(
             'Reads everything that can be read from the selected vehicle and records it to a file, failures included. Nothing is '
@@ -885,14 +888,14 @@ class CarTestPage(Page):
 
     def _running(self, running: bool) -> None:
         self.start_button.setEnabled(not running)
-        self.open_button.setEnabled(not running)
-        self.cancel_button.setEnabled(running)
+        for widget in (self.open_button, self.seconds, self.other_pins):
+            widget.setEnabled(not running)
         if running:
             self.state.setText('Recording to {}'.format(self.path))
 
     def _done(self, complete: bool) -> None:
         self._running(False)
-        self.state.setText('{}. Saved to {}'.format('Finished' if complete else 'Cancelled', self.path))
+        self.state.setText('{}. Saved to {}'.format('Finished' if complete else 'Aborted', self.path))
 
     def _car_test_failed(self, message: str) -> None:
         self._running(False)

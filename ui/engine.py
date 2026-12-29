@@ -11,7 +11,7 @@ from gkbus.exceptions import GkbusException
 from PySide6.QtCore import QObject, Signal
 
 from car_test import run_car_test
-from connection import DiagnosticError, EcuConnection
+from connection import Aborted, DiagnosticError, EcuConnection
 from data_types import ActuationTestNode, CurrentDataNode, Module
 from definitions import bcm_variants
 from frames import Framing
@@ -31,10 +31,11 @@ LOST_AFTER = 3          # failed exchanges in a row
 class Failure(str):
     """What went wrong, in words"""
     adapter: bool   # it was the adapter, not the car
+    aborted: bool   # the user wanted it
 
-    def __new__(cls, text: str, adapter: bool) -> 'Failure':
+    def __new__(cls, text: str, adapter: bool, aborted: bool = False) -> 'Failure':
         failure = super().__new__(cls, text)
-        failure.adapter = adapter
+        failure.adapter, failure.aborted = adapter, aborted
         return failure
 
 
@@ -55,6 +56,7 @@ class Engine(QObject):
     connected = Signal(object, str)        # Definition, adapter description
     disconnected = Signal(str)             # reason, empty if asked for
     busy = Signal(str)                     # what it is doing, empty when done
+    progress = Signal(int, int)            # steps done and in all, of what is running
     traffic = Signal(float, str, str, str) # time, module, direction, hex
     readings = Signal(float, object)       # time, {id(node): Reading | None}
     voltage = Signal(float)
@@ -103,6 +105,7 @@ class Engine(QObject):
 
     def connect_module(self, candidates: list, port: str, done, failed) -> None:
         """Connect to the first of the definitions that answers"""
+        self.cancel.clear()
         self.submit('Connecting', lambda: self._connect(candidates, port), done, failed)
 
     def disconnect_module(self) -> None:
@@ -137,6 +140,7 @@ class Engine(QObject):
         self._submit_exclusive('Vehicle scan', lambda: self._scan(systems, port, progress), done, failed)
 
     def identify(self, port: str, done, failed) -> None:
+        self.cancel.clear()
         self.submit('Looking for the car', lambda: self._identify(port), done, failed)
 
     def car_test(self, systems: list, port: str, path: str, vehicle: str, seconds: float, progress, done, failed) -> None:
@@ -169,11 +173,11 @@ class Engine(QObject):
         try:
             result = work()
         except Exception as e:
-            if not isinstance(e, (DiagnosticError, GkbusException)):
+            if not isinstance(e, (DiagnosticError, GkbusException, Aborted)):
                 logger.exception('%s failed', label)
                 e = RuntimeError('Unexpected error, please report it: {}: {}'.format(type(e).__name__, e))
             if failed is not None:
-                self._deliver.emit(failed, Failure(str(e) or type(e).__name__, isinstance(e, AdapterError)))
+                self._deliver.emit(failed, Failure(str(e) or type(e).__name__, isinstance(e, AdapterError), isinstance(e, Aborted)))
         else:
             if done is not None:
                 self._deliver.emit(done, result)
@@ -251,14 +255,17 @@ class Engine(QObject):
             self.traffic.emit(time.time(), module.system_id or '', direction, pdu.hex(' ').upper())
             if self._recorder is not None:
                 self._recorder.traffic(module, direction, pdu)
-        return EcuConnection(module, device=self._device, on_traffic=on_traffic, read_only=read_only)
+        return EcuConnection(module, device=self._device, on_traffic=on_traffic, read_only=read_only,
+                             cancelled=self.cancel.is_set)
 
     def _connect(self, candidates: list, port: str):
         self._close('')
         self._open_device(port)
         problems = []
         try:
-            for definition in candidates:
+            for i, definition in enumerate(candidates):
+                self.busy.emit('Connecting to {}'.format(definition.code))
+                self.progress.emit(i, len(candidates))
                 connection = self._new_connection(definition.module)
                 try:
                     connection.connect()
@@ -267,10 +274,16 @@ class Engine(QObject):
                     continue
                 try:
                     definition = self._check_bcm(connection, definition)
+                    if self.cancel.is_set():
+                        raise Aborted('Aborted')
                 except DiagnosticError as e:
                     connection.disconnect()
                     problems.append('{}: {}'.format(definition.code, e))
                     continue
+                except Aborted:
+                    connection.disconnect()
+                    raise
+                connection.cancelled = None  # from here on nothing may be skipped, stopping a test least of all
                 self._connection, self._failures, self._last_voltage = connection, 0, 0.0
                 self.connected.emit(definition, self._device.description())
                 return definition
@@ -358,15 +371,21 @@ class Engine(QObject):
             raise DiagnosticError('Creating the file failed: {}'.format(e)) from e
 
         def report(name: str, result: str) -> None:
-            self.busy.emit('Testing the car: {}'.format(name))
             self._deliver.emit(progress, (name, result))
+
+        def starting(name: str, done: int, total: int) -> None:
+            self.busy.emit(name)
+            self.progress.emit(done, total)
         try:
             try:
                 self._open_device(port)
             except AdapterError as e:
                 self._recorder.step('Adapter', 'Failed: {}'.format(e))
                 raise
-            return run_car_test(self._device, self._read_only_connection, systems, self._recorder, seconds, report, self.cancel.is_set)
+            return run_car_test(self._device, self._read_only_connection, systems, self._recorder, seconds, report, self.cancel.is_set, starting)
+        except Aborted:
+            self._recorder.step('Aborted', 'by the user')
+            return False
         finally:
             recorder, self._recorder = self._recorder, None
             recorder.finish()
@@ -377,23 +396,21 @@ class Engine(QObject):
         self._close('')
         self._open_device(port)
         try:
+            done, total = 0, sum(len(definitions) for _, definitions in systems)
             for system, definitions in systems:
-                if self.cancel.is_set():
-                    return False
-                self.busy.emit('Scanning {}'.format(system.title))
-                result = self._scan_system(system, definitions)
-                if self.cancel.is_set() and result['definition'] is None:
-                    return False  # it was not given its chance
-                self._deliver.emit(progress, result)
+                self._deliver.emit(progress, self._scan_system(system, definitions, done, total))
+                done += len(definitions)
             return True
+        except Aborted:
+            return False  # what it was at was not given its chance, so there is no result for it
         finally:
             self._close_device()
 
-    def _scan_system(self, system, definitions: list) -> dict:
+    def _scan_system(self, system, definitions: list, done: int, total: int) -> dict:
         result = {'system': system, 'definition': None, 'dtcs': None, 'information': [], 'problem': ''}
-        for definition in definitions:
-            if self.cancel.is_set():
-                break
+        for i, definition in enumerate(definitions):
+            self.busy.emit('{} ({})'.format(system.title, definition.code))
+            self.progress.emit(done + i, total)
             connection = self._read_only_connection(definition.module)
             try:
                 connection.connect()

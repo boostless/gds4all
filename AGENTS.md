@@ -71,6 +71,8 @@ Keep these, and their tests, unless the user explicitly decides otherwise:
 
 ## Traps
 
+- `Aborted` (the Abort button) is deliberately not a `DiagnosticError`, so code that skips modules that don't answer can't swallow it. The check is dropped once a module is connected for use, and on disconnect: stop requests are always sent.
+- Painting errors are only printed, tests that never draw a widget miss them. Draw new ones with `grab()`.
 - `datatype` of a live value is its byte order (1 msb, 2 lsb first). Siemens ECUs send most 16 bit values lsb first.
 - One GDS code can mean several files (`BCF1` is `BCF1G0` and `BCF1N0`). `load_ecu()` takes the largest, `bcm_variants()` tells BCMs apart.
 - `utils` has a global named `collections`, so `from utils import *` hides the standard module.

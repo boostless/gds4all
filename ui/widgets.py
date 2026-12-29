@@ -1,12 +1,13 @@
 """Bits shared by the pages"""
 import csv
 import os
+import time
 
-from PySide6.QtCore import QSettings, QStandardPaths, Qt
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtCore import QRectF, QSettings, QStandardPaths, Qt, QTimer
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
-    QAbstractItemView, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
-    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QProgressBar,
+    QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ui import theme
@@ -141,6 +142,113 @@ def row(*widgets) -> QHBoxLayout:
     for widget in widgets:
         layout.addStretch(1) if widget is None else layout.addWidget(widget)
     return layout
+
+
+class Spinner(QWidget):
+    """Turns while it is visible"""
+
+    def __init__(self, size: int = 18) -> None:
+        super().__init__()
+        self.setFixedSize(size, size)
+        self._angle = 0
+        self._timer = QTimer(self, interval=40)
+        self._timer.timeout.connect(self._turn)
+
+    def _turn(self) -> None:
+        self._angle = (self._angle - 12) % 360
+        self.update()
+
+    def showEvent(self, event) -> None:
+        self._timer.start()
+
+    def hideEvent(self, event) -> None:
+        self._timer.stop()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        width = self.width() / 8
+        area = QRectF(self.rect()).adjusted(width, width, -width, -width)
+        for color, start, span in ((theme.GRID, 0, 360), (theme.ACCENT, self._angle, 100)):
+            painter.setPen(QPen(QColor(color), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawArc(area, start * 16, span * 16)
+
+
+class ActivityBar(QFrame):
+    """What a long job is doing, how far it is and how long it has been at it, with a way to stop it"""
+
+    def __init__(self, abort) -> None:
+        super().__init__(objectName='activity')
+        self._abort = abort
+        self._started = 0.0
+        self.title, self.step, self.count = label('', 'jobtitle'), label(), label('', 'jobcount')
+        self.step.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)  # a long name must not widen the window
+        self.bar = QProgressBar(textVisible=False)
+        self.bar.setFixedHeight(6)
+        self.abort_button = button('Abort', self.abort, 'danger', 'Stop after the request that is being sent')
+        self.abort_button.setMinimumWidth(84)  # room for "Aborting…", so that nothing moves
+        self._timer = QTimer(self, interval=250)
+        self._timer.timeout.connect(self._show_time)
+        texts = QHBoxLayout()
+        texts.setSpacing(10)
+        texts.addWidget(self.title)
+        texts.addWidget(self.step, 1)
+        texts.addWidget(self.count)
+        middle = QVBoxLayout()
+        middle.setSpacing(6)
+        middle.addLayout(texts)
+        middle.addWidget(self.bar)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(14, 9, 14, 9)
+        layout.setSpacing(12)
+        layout.addWidget(Spinner(24))
+        layout.addLayout(middle, 1)
+        layout.addWidget(self.abort_button)
+        self.hide()
+
+    @property
+    def running(self) -> bool:
+        return self._timer.isActive()
+
+    @property
+    def elapsed(self) -> str:
+        seconds = int(time.monotonic() - self._started)
+        return '{}:{:02d}'.format(seconds // 60, seconds % 60)
+
+    def start(self, title: str) -> None:
+        self._started, self._steps = time.monotonic(), ''
+        self.title.setText(title)
+        self.step.setText('Starting…')
+        self.bar.setRange(0, 0)  # moves by itself until the number of steps is known
+        self.abort_button.setText('Abort')
+        self.abort_button.setEnabled(True)
+        self._show_time()
+        self._timer.start()
+        self.show()
+
+    def finish(self) -> None:
+        self._timer.stop()
+        self.hide()
+
+    def abort(self) -> None:
+        self._abort()
+        self.abort_button.setText('Aborting…')
+        self.abort_button.setEnabled(False)
+        self.step.setText('Aborting, ending the connection properly first…')
+
+    def set_step(self, text: str) -> None:
+        if text and self.abort_button.isEnabled():
+            self.step.setText(text)
+
+    def set_progress(self, done: int, total: int) -> None:
+        if total > 1:
+            self.bar.setRange(0, total)
+            self.bar.setValue(done)
+            self._steps = 'Step {} of {}   '.format(min(done + 1, total), total)
+            self._show_time()
+
+    def _show_time(self) -> None:
+        self.count.setText(self._steps + self.elapsed)
 
 
 class Page(QWidget):

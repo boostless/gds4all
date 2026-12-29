@@ -48,6 +48,10 @@ class DiagnosticError(RuntimeError):
     pass
 
 
+class Aborted(Exception):
+    """The user stopped it. Not a DiagnosticError, so that nothing takes it for a module that does not answer"""
+
+
 class NoResponseError(DiagnosticError):
     pass
 
@@ -89,16 +93,19 @@ class EcuConnection:
         device=None,
         on_traffic: Callable[[str, bytes], None] | None = None,
         read_only: bool = False,
+        cancelled: Callable[[], bool] | None = None,
     ):
         """
         :param interface: gkbus port, e.g. j2534:openport, can0 or COM3. Not used if a device is given
         :param device: gkbus device to use, it is left open on disconnect
         :param on_traffic: called with 'TX' or 'RX' and the PDU
         :param read_only: refuse to send anything that could change something
+        :param cancelled: asked before every request, raises Aborted if it says so. Disconnecting always works
         """
         self.module = module
         self.interface = interface
         self.read_only = read_only
+        self.cancelled = cancelled
         self.transport = None
         self._device = device
         self._owns_device = device is None
@@ -110,6 +117,10 @@ class EcuConnection:
     @property
     def connected(self) -> bool:
         return self.transport is not None
+
+    def _check_cancelled(self) -> None:
+        if self.cancelled is not None and self.cancelled():
+            raise Aborted('Aborted')
 
     # connecting
 
@@ -151,6 +162,7 @@ class EcuConnection:
             wake_up = Request(b'\x81', setup.tx_id, setup.rx_id, self._default_length_byte)
         others = [x for x in setup.start_requests if x is not wake_up]
         for attempt in range(CONNECT_ATTEMPTS):
+            self._check_cancelled()
             if attempt == 1 and isinstance(self._device, J2534Device):
                 # the adapter may pulse the L-line too, which can switch the K-line to another module
                 channel = KLineOnlyChannel(self._device)
@@ -174,6 +186,7 @@ class EcuConnection:
         self.transport = Iso9141Transport(self._device)
         self.transport.open()
         for address in [x for x in setup.init_addresses for _ in range(2)]:
+            self._check_cancelled()
             time.sleep(0.3)  # idle time before the address byte
             try:
                 key_bytes = self.transport.init(address)
@@ -235,6 +248,7 @@ class EcuConnection:
         return known[0].length_byte if known else False
 
     def disconnect(self) -> None:
+        self.cancelled = None  # ending the session must not be skipped
         with self._lock:
             if self.transport is not None:
                 setup = self.module.communication_setup
@@ -312,6 +326,7 @@ class EcuConnection:
     def _exchange(self, transport, pdu: bytes, timeout: float) -> bytes:
         busy_until = time.monotonic() + 3
         while True:
+            self._check_cancelled()
             self._on_traffic('TX', pdu)
             transport.send_pdu(pdu)
             deadline = time.monotonic() + timeout

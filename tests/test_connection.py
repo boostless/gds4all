@@ -1,7 +1,7 @@
 import pytest
 from gkbus.exceptions import TimeoutException
 
-from connection import EcuConnection, NegativeResponseError, NoResponseError
+from connection import Aborted, EcuConnection, NegativeResponseError, NoResponseError
 from definitions import load_definition
 from simulator import SimulatedDevice
 from special_functions import EXIT_STEP, run_step
@@ -125,3 +125,12 @@ def test_kline_session_is_ended(connect, code):
     connection, ecu = connect(code)
     connection.disconnect()
     assert ecu.requests[-1] == b'\x82' and ecu.requests.count(b'\x82') == 1
+
+
+def test_abort_still_ends_the_session(connect):
+    connection, ecu = connect('EHSC')
+    connection.cancelled = lambda: True
+    with pytest.raises(Aborted):
+        connection.read_dtcs()
+    connection.disconnect()
+    assert ecu.requests[-1] == b'\x82'

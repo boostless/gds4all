@@ -16,11 +16,13 @@ from vehicle_id import decode_vin, identify
 def run_car_test(
     device, connect: Callable[[Module], EcuConnection], systems: list, recorder: Recorder, seconds: float,
     progress: Callable[[str, str], None], cancelled: Callable[[], bool],
+    starting: Callable[[str, int, int], None] = lambda name, done, total: None,
 ) -> bool:
     """:param connect: creates a connection that refuses anything but reads
     :param systems: [(System, [Definition])]
     :param seconds: how long to sample live data of the engine
     :param progress: called with the name of a step and its result
+    :param starting: called with the name of a step before it, how many are done and how many there are
     :return: False if it was cancelled
     """
     def report(name: str, result: str) -> None:
@@ -39,6 +41,8 @@ def run_car_test(
 
     if cancelled():
         return False
+    done, total = 0, 1 + sum(len(definitions) for _, definitions in systems)
+    starting('Find the car', done, total)
     try:
         found = identify(connect)
         text = 'Engine ECU answers over {}'.format(found.framing.name)
@@ -56,6 +60,8 @@ def run_car_test(
             if cancelled():
                 return False
             name = '{} ({})'.format(system.title, definition.code)
+            done += 1
+            starting(name, done, total)
             connection = connect(definition.module)
             try:
                 connection.connect()
@@ -63,7 +69,10 @@ def run_car_test(
                 report(name, 'Not connected: {}'.format(e))
                 continue
             try:
-                report(name, _read_module(connection, definition, seconds if system.group == 'ENGINE' else 0, cancelled))
+                sampling = seconds if system.group == 'ENGINE' else 0
+                if sampling:
+                    starting('{}, live data for {:.0f} s'.format(name, sampling), done, total)
+                report(name, _read_module(connection, definition, sampling, cancelled))
             finally:
                 connection.disconnect()
     return not cancelled()

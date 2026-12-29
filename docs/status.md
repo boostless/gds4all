@@ -11,6 +11,7 @@ Last updated 2026-12-28, after the first recording from the car. Update this fil
 - Car detection by VIN, vehicle scan with report, guided tests
 - Car test with recording and replay
 - BCM output tests, built and locked
+- Progress strip with step, time and Abort for scan, car test, detection and connecting
 - Windows installer and portable zip from a tag, with checksums
 
 ## First recording from the car

@@ -12,6 +12,7 @@ from frames import Framing
 from ui import theme
 from ui.engine import SIMULATOR
 from ui.main_window import MainWindow
+from ui.widgets import Spinner
 
 
 def wait(condition, timeout=8):
@@ -166,11 +167,54 @@ def test_nothing_else_runs_beside_a_scan(window):
     page = window.pages['Vehicle scan']
     page.scan()
     assert not window.connect_button.isEnabled() and not window.sidebar.isEnabled() and not window.adapter.isEnabled()
-    assert page.cancel_button.isEnabled() and not window.pages['Car test'].isEnabled()
-    page.cancel_button.click()
+    assert window.job.isVisibleTo(window) and window.job.title.text() == 'Vehicle scan'
+    assert not window.pages['Car test'].isEnabled()
+    window.job.abort_button.click()
+    assert not window.job.abort_button.isEnabled()
     wait(lambda: page.scan_button.isEnabled(), 20)
     assert window.connect_button.isEnabled() and window.sidebar.isEnabled()
+    assert not window.job.isVisibleTo(window) and 'Aborted' in page.state.text()
     assert all(x['definition'] or x['problem'] for x in page.results)  # the one it was at isn't reported as fine
+
+
+def _silent_car(monkeypatch):
+    monkeypatch.setattr('simulator.SimulatedModule.answers', lambda self, pdu: [])
+    monkeypatch.setattr('simulator.SimulatedModule.wakes', lambda self, address: False)
+
+
+def test_abort_does_not_wait_for_a_silent_module(window, monkeypatch):
+    _silent_car(monkeypatch)
+    flags = Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive
+    window.tree.setCurrentItem(window.tree.findItems('EHSC', flags)[0])
+    monkeypatch.setattr('ui.main_window.QMessageBox.exec', lambda self: pytest.fail('there is nothing to tell'))
+    for start in (window.toggle_connection, window.detect):
+        start()
+        wait(lambda: window.job.running and 'Starting' not in window.job.step.text())
+        window.job.abort_button.click()
+        wait(lambda: not window.connecting, 2.5)
+        assert not window.job.running and window.connect_button.isEnabled()
+
+
+def test_progress_is_drawn(window, capfd):
+    """An exception while painting only gets printed"""
+    window.job.start('Vehicle scan')
+    window.job.set_progress(3, 12)
+    first = window.job.grab().toImage()
+    window.job.findChild(Spinner)._turn()
+    assert window.job.grab().toImage() != first and 'Step 4 of 12' in window.job.count.text()
+    window.job.finish()
+    assert 'Traceback' not in capfd.readouterr().err
+
+
+def test_car_test_can_be_aborted(window, tmp_path, monkeypatch):
+    _silent_car(monkeypatch)
+    page, path = window.pages['Car test'], tmp_path / 'car.jsonl'
+    monkeypatch.setattr(page, 'save_path', lambda *x: str(path))
+    page.start()
+    wait(lambda: 'Step 2 of' in window.job.count.text())
+    window.job.abort_button.click()
+    wait(lambda: page.start_button.isEnabled(), 2.5)
+    assert page.state.text().startswith('Aborted') and '"Aborted"' in path.read_text(encoding='utf8')
 
 
 def test_filter_survives_new_rows(window):
